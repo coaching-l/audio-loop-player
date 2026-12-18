@@ -71,7 +71,10 @@ function loadKeys(entry, url) {
   const run = (async () => {
     try {
       const response = await fetch(url, {
-        redirect: "error",
+        // Workers accept only "follow" and "manual" here ("error" throws, so the keys
+        // were never fetched on Cloudflare). "manual" does not follow; a redirect is not
+        // "ok", so it counts as a failed fetch.
+        redirect: "manual",
         signal: AbortSignal.timeout(KEYS_TIMEOUT),
         cf: { cacheTtl: 300 },
       });

@@ -40,16 +40,32 @@ const claims = (extra = {}) => ({
 
 let accessKey, strangerKey, nextKey, teamBKey;
 let holdTeamKeys = null; // when set, the first team's key fetch waits for this promise
-const calls = { upstream: [], keys: 0, unexpected: [] };
+const calls = { upstream: [], keys: 0, keyRedirectModes: [], unexpected: [] };
 let keysAvailable = true;
+let keysRedirect = false; // when set, the key address answers with a redirect
 let publishedKeys = () => [accessKey.jwk];
 const realFetch = globalThis.fetch;
 
 // Stands in for the network the Worker reaches: Access's public keys and the paid API.
 function fakeNetwork(input, init) {
   const url = typeof input === "string" ? input : input.url;
+  // As in the Workers runtime, which accepts only these two (the keys were once fetched
+  // with "error", which works in Node but throws on Cloudflare).
+  if (init?.redirect !== undefined && !["follow", "manual"].includes(init.redirect))
+    return Promise.reject(new TypeError(`Invalid redirect value: ${init.redirect}`));
   if (url === `${TEAM}/cdn-cgi/access/certs`) {
     calls.keys++;
+    calls.keyRedirectModes.push(init?.redirect);
+    if (keysRedirect) {
+      // The redirect carries well-formed keys, so only refusing the redirect keeps them out.
+      const elsewhere = "https://elsewhere.example/keys";
+      if (init?.redirect !== "manual") {
+        // "follow" (also the default): act as if the redirect were followed.
+        calls.unexpected.push(elsewhere);
+        return Promise.resolve(Response.json({ keys: publishedKeys() }));
+      }
+      return Promise.resolve(Response.json({ keys: publishedKeys() }, { status: 302, headers: { Location: elsewhere } }));
+    }
     if (!keysAvailable) return Promise.resolve(new Response("down", { status: 500 }));
     // A short delay, so requests that arrive together really overlap.
     const answer = () => Response.json({ keys: publishedKeys() });
@@ -91,8 +107,10 @@ test.afterAll(() => { globalThis.fetch = realFetch; });
 test.beforeEach(() => {
   calls.upstream = [];
   calls.keys = 0;
+  calls.keyRedirectModes = [];
   calls.unexpected = [];
   keysAvailable = true;
+  keysRedirect = false;
   publishedKeys = () => [accessKey.jwk];
   holdTeamKeys = null;
   resetKeyCacheForTests();
@@ -159,6 +177,22 @@ test.describe("Worker checks (Node only)", () => {
     const response = await worker.fetch(apiCall(await sign(claims(), accessKey)), env());
     expect(response.status).toBe(503);
     expect(calls.upstream).toHaveLength(0);
+  });
+
+  // On Cloudflare the sign-in always failed with "unavailable": the key fetch asked for
+  // redirect "error", which Workers do not accept. The fake network now refuses it too.
+  test("the keys are fetched with options Workers accept, and a redirect is not followed", async () => {
+    const response = await worker.fetch(apiCall(await sign(claims(), accessKey)), env());
+    expect(response.status).toBe(200);
+    expect(calls.keys).toBe(1);
+    expect(calls.keyRedirectModes).toEqual(["manual"]);
+    resetKeyCacheForTests();
+    keysRedirect = true;
+    const redirected = await worker.fetch(apiCall(await sign(claims(), accessKey)), env());
+    expect(redirected.status).toBe(503);
+    expect(calls.keyRedirectModes).toEqual(["manual", "manual"]);
+    expect(calls.unexpected).toEqual([]);
+    expect(calls.upstream).toHaveLength(1);
   });
 
   test("time claims must be finite numbers, even in a correctly signed token", async () => {
