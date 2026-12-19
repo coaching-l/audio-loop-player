@@ -42,8 +42,8 @@
       content="端末の音声で、繰り返し聴く・声に出す。アップロード不要の語学学習プレーヤー。"
     />
     <title>音声リピートプレーヤー | COACHING-L</title>
-    <link rel="stylesheet" href="./style.css?v=73" />
-    <script type="module" src="./app.js?v=73"></script>
+    <link rel="stylesheet" href="./style.css?v=74" />
+    <script type="module" src="./app.js?v=74"></script>
   </head>
   <body>
     <main>
@@ -1020,6 +1020,10 @@
         <p id="translation-status" class="small" role="status"></p>
         <p id="translation-result" class="translation-result" lang="ja"></p>
         <button id="translation-retry" class="button secondary" type="button" hidden>もう一度翻訳する</button>
+        <div id="translation-sign-in" hidden>
+          <p class="small">招待されたメールアドレスでログインします。小窓が開くので、メールに届く確認コードを入力してください。一度ログインすると、しばらくは確認コードなしで使えます。</p>
+          <button id="translation-sign-in-button" class="button" type="button">ログイン</button>
+        </div>
         <p class="small">日本語翻訳機能はオンラインのときに利用できます。保存済みの訳はオフラインでも確認できます。</p>
         <p class="small translation-service-note">翻訳する文と前後各1文・文脈の指定をCloudflare経由でDeepLへ送信します。個人情報や機密情報を含む文は翻訳しないでください。翻訳には誤りが含まれる場合があります。</p>
         <p id="translation-provider-note" class="small">翻訳：<a href="https://www.deepl.com/" target="_blank" rel="noopener noreferrer">DeepL</a>（無料クレジットの上限に達すると、新しい翻訳は停止します）</p>

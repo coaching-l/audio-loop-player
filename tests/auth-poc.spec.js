@@ -366,7 +366,7 @@ test.describe("test page files (Node only)", () => {
     const policy = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="(default-src[^"]+)"/)[1];
     expect(policy).toBe(`default-src 'none'; script-src 'self'; style-src 'self'; connect-src ${origin}; base-uri 'none'; form-action 'none'`);
     // It uses the same browser-side code as the tests above, not a copy.
-    expect(code).toContain('import { createAuthClient } from "../workers/auth-poc/client.js";');
+    expect(code).toContain('import { createAuthClient } from "../auth-client.js";');
     // Not part of the app: not in the offline cache, not linked from the app's page.
     expect(await readFile("sw.js", "utf8")).not.toContain("auth-test");
     expect(await readFile("index.html", "utf8")).not.toContain("auth-test");
@@ -404,12 +404,12 @@ test.describe("sign-in window and API call in a browser", () => {
   const REAL_API = "https://coaching-l-auth-poc.hitch1126.workers.dev";
 
   test.beforeAll(async () => {
-    const clientCode = await readFile("workers/auth-poc/client.js");
+    const clientCode = await readFile("auth-client.js");
     app = createServer(async (req, res) => {
       // The test page as published, pointed at the stand-in Worker instead of the real one.
       // Served under the same path as on GitHub Pages, so a link that only works at the
       // site's root would fail here too.
-      const files = ["auth-test/index.html", "auth-test/page.js", "auth-test/page.css", "workers/auth-poc/client.js"];
+      const files = ["auth-test/index.html", "auth-test/page.js", "auth-test/page.css", "auth-client.js"];
       const published = Object.fromEntries(files.map((file) => [`/audio-loop-player/${file.replace(/index\.html$/, "")}`, file]));
       if (published[req.url]) {
         const text = (await readFile(published[req.url], "utf8")).split(REAL_API).join(apiOrigin);

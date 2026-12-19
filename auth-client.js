@@ -1,4 +1,4 @@
-// Browser side of the verification (not loaded by the app yet).
+// Sign-in for the translation API (Cloudflare Access), used by the app and the test page.
 // The Access token lives only in this module's memory: not in localStorage, cookies, the
 // URL or the Service Worker cache. Reloading the page forgets it; signing in again is
 // quick while the Access session lasts (no new PIN).
@@ -54,7 +54,7 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
     session = null;
   }
 
-  async function call(path, body) {
+  async function call(path, body, { signal } = {}) {
     if (!signedIn()) throw new Error("sign_in_required");
     const used = session;
     const response = await fetch(`${apiOrigin}${path}`, {
@@ -64,6 +64,7 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
       referrerPolicy: "no-referrer",
       headers: { "Authorization": `Bearer ${used.token}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal,
     });
     // Only the session this call used: a late 401 must not end a newer sign-in.
     if (response.status === 401 && session === used) session = null;

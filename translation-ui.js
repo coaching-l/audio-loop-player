@@ -1,5 +1,6 @@
 import { CONTEXT_TRANSLATION_URL } from "./translation-config.js";
-import { CONTEXT_PROVIDER, sentenceContext, contextKey, translateContext } from "./context-translation.js";
+import { CONTEXT_PROVIDER, SIGN_IN_REQUIRED, sentenceContext, contextKey, translateContext } from "./context-translation.js";
+import { createAuthClient } from "./auth-client.js";
 import { translateJapanese, TRANSLATION_PROVIDER } from "./translation.js";
 
 // Keep translation gestures separate from sentence playback and scrolling.
@@ -18,7 +19,12 @@ export function setupTranslation({ context, save }) {
   const status = $("translation-status");
   const output = $("translation-result");
   const retry = $("translation-retry");
-  let active = null, request = null, press = null, suppress = null;
+  const signInBox = $("translation-sign-in");
+  const signInButton = $("translation-sign-in-button");
+  // Sign-in for the translation Worker (Cloudflare Access). The token stays in memory.
+  const auth = CONTEXT_TRANSLATION_URL ? createAuthClient({ apiOrigin: new URL(CONTEXT_TRANSLATION_URL).origin }) : null;
+  const translatePath = CONTEXT_TRANSLATION_URL ? new URL(CONTEXT_TRANSLATION_URL).pathname : "";
+  let active = null, request = null, press = null, suppress = null, signingIn = null;
   function cancelPress() {
     clearTimeout(press?.timer);
     press = null;
@@ -46,6 +52,7 @@ export function setupTranslation({ context, save }) {
     $("translation-original").lang = sourceLanguage;
     output.textContent = "";
     retry.hidden = true;
+    signInBox.hidden = true;
     const now = context();
     const saved = Array.isArray(now?.transcript.translations) ? now.transcript.translations : [];
     const translationContext = { ...target.context, domain: domain.value };
@@ -63,7 +70,7 @@ export function setupTranslation({ context, save }) {
     status.textContent = "日本語に翻訳しています…";
     try {
       const text = CONTEXT_TRANSLATION_URL
-        ? await translateContext(CONTEXT_TRANSLATION_URL, target.source, sourceLanguage, translationContext, controller.signal)
+        ? await translateContext(auth, translatePath, target.source, sourceLanguage, translationContext, controller.signal)
         : await translateJapanese(target.source, sourceLanguage, controller.signal);
       if (controller.signal.aborted || request !== controller || active !== target) return;
       const current = context();
@@ -78,6 +85,11 @@ export function setupTranslation({ context, save }) {
       status.textContent = persisted ? "この端末に日本語訳を保存しました。" : "日本語訳を表示しましたが、端末に保存できませんでした。";
     } catch (error) {
       if (controller.signal.aborted || request !== controller || active !== target) return;
+      if (error.message === SIGN_IN_REQUIRED) {
+        status.textContent = "翻訳を使うにはログインが必要です。";
+        signInBox.hidden = false;
+        return;
+      }
       status.textContent = error.message;
       retry.hidden = false;
     } finally {
@@ -148,6 +160,30 @@ export function setupTranslation({ context, save }) {
     void translate();
   });
   retry.addEventListener("click", () => void translate());
-  document.addEventListener("visibilitychange", () => { if (document.hidden) close(); });
+  const signInMessages = {
+    popup_blocked: "ログイン用の小窓を開けませんでした。ポップアップを許可してから、もう一度お試しください。",
+    timeout: "ログインが完了しませんでした。もう一度お試しください。",
+  };
+  signInButton.addEventListener("click", () => {
+    // Opened right here in the tap, with nothing awaited first, so it is not blocked.
+    const attempt = auth.signIn();
+    signingIn = attempt;
+    signInButton.disabled = true;
+    status.textContent = "小窓でログインしてください…";
+    attempt.then(() => {
+      if (signingIn !== attempt) return;
+      signInBox.hidden = true;
+      if (dialog.open && active) void translate();
+    }, (error) => {
+      if (signingIn !== attempt || !dialog.open) return;
+      status.textContent = signInMessages[error.message] || "ログインできませんでした。もう一度お試しください。";
+    }).finally(() => {
+      if (signingIn === attempt) signingIn = null;
+      signInButton.disabled = false;
+    });
+  });
+  // On a phone the sign-in window is another tab, which hides this page: keep the dialog
+  // open meanwhile, so the translation continues when the user comes back.
+  document.addEventListener("visibilitychange", () => { if (document.hidden && !signingIn) close(); });
   return { sync };
 }

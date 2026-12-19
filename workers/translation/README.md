@@ -4,6 +4,16 @@
 
 今回のアカウントはDeveloperの1回限り100万文字クレジット。利用量APIで上限1,000,000、比較前0、比較後242文字を確認。月50万文字が補充される旧API Freeとして案内しない。期限と使い切った後の契約条件はアカウント画面で確認する。無料クレジットを使い切ったら翻訳を停止し、有料契約へ変更しない。
 
+## ログイン（Cloudflare Access）
+
+翻訳は、招待された人がログインしたときだけ使える。仕組みは [workers/auth-poc/](../auth-poc/README.md) で検証し、iPhoneのSafariで確かめた方式。
+
+- 誰がログインできるかは、Accessのアプリ（`<このWorkerのホスト>/auth/*` だけを保護）のポリシーで管理する（メールアドレスを1件ずつ追加）。Workerの側には許可一覧を置かない。
+- アプリは翻訳ダイアログの「ログイン」から小窓で `/auth/handoff` を開く。AccessがメールPINでログインさせ、署名したトークン（JWT）を付けて要求を通す。Workerはそれを検証し、アプリ（`ALLOWED_ORIGIN` だけ）へ `postMessage` で渡す。トークンはアプリのメモリだけに持ち、端末に保存しない（ページを開き直すと、もう一度「ログイン」を押す。Accessのセッション中は確認コード不要）。
+- `/translate` は要求ごとに `Authorization: Bearer <トークン>` を検証する：Accessの公開鍵による署名、発行元（`TEAM_DOMAIN`）、対象アプリ（`ACCESS_AUD`）、期限、利用者のトークンであること（サービストークンは不可）、`BLOCKED_EMAILS` に入っていないこと。通らなければ401／403で、DeepLは呼ばない。IPごとの回数制限も、ログインの確認の後に行う（未ログインの要求で他の人の枠を使い切れない）。
+- 変数：`TEAM_DOMAIN`（例 `https://<チーム名>.cloudflareaccess.com`、末尾の `/` なし）、`ACCESS_AUD`（Accessのアプリの「Application Audience (AUD) Tag」、64文字）。どちらかが空・不正なら503で、翻訳しない。`BLOCKED_EMAILS`（カンマ区切り、任意）：すぐに止めたい人。Accessのポリシーから外しても、その人のセッション（最長7日の予定）が切れるまではトークンが有効なため、急ぐときはここに書く。
+- 公開鍵の取得に失敗したときは503（60秒は取り直さない）。
+
 ## 配置
 
 1. Workers FreeのCloudflareアカウントで、このディレクトリの `wrangler.jsonc` を使い `npx wrangler deploy`。初期状態は `ENABLED=false`。
@@ -22,7 +32,7 @@
 
 端末の訳キャッシュは原文・前後文・文脈・言語・プロバイダー版を含めて一致を判定する。古いMyMemory訳をDeepL訳として再利用しない。端末に保存済みの訳はオフラインでも利用できる。教材切り替え・ダイアログ閉鎖時は通信を中止し、古い応答を保存しない。
 
-検証：`node --test tests/context-translation.node.mjs`、`npx playwright test tests/translation.spec.js tests/release.spec.js --project=chromium`。実APIで精度を評価した結果と、モックによる実装テストは区別する。
+検証：`npx playwright test tests/translation-worker.spec.js tests/context-translation.spec.js tests/translation.spec.js tests/release.spec.js --project=chromium`（Workerのテストは以前の `tests/context-translation.node.mjs` から移し、CIで動くようにした）。実APIで精度を評価した結果と、モックによる実装テストは区別する。
 
 ## 検証・配置状況（2026-11-11）
 
