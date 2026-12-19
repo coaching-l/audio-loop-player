@@ -2,7 +2,6 @@ import { test, expect } from "@playwright/test";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import worker, { verifyAccessToken, resetKeyCacheForTests } from "../workers/auth-poc/worker.js";
-import testPage from "../workers/auth-poc-app/worker.js";
 
 // Everything outside this process is a stand-in: the Access signing keys are made here,
 // and the "paid API" is a counter. No real Cloudflare, DeepL, OpenAI or Claude call.
@@ -353,36 +352,24 @@ test.describe("Worker checks (Node only)", () => {
   });
 });
 
-// The test page (a separate Worker) used to try the sign-in on a phone.
-test.describe("test page Worker (Node only)", () => {
+// The test page (auth-test/ on the app's site) used to try the sign-in on a phone.
+test.describe("test page files (Node only)", () => {
   test.beforeEach(({}, testInfo) => test.skip(testInfo.project.name !== "chromium", "Node only: once is enough"));
-  const open = (apiOrigin, url = "https://page.example/", init) => testPage.fetch(new Request(url, init), { API_ORIGIN: apiOrigin });
 
-  test("its copy of the browser-side code matches client.js", async () => {
-    const client = (await readFile("workers/auth-poc/client.js", "utf8")).split("\n").slice(5).join("\n").trimEnd()
-      .replace("export function createAuthClient", "function createAuthClient");
-    const page = await readFile("workers/auth-poc-app/worker.js", "utf8");
-    const copy = page.split('("export" removed). A test checks they match. ----\n')[1].split("\n// ---- End of the copy. ----")[0].trimEnd();
-    expect(copy).toBe(client);
-  });
-
-  test("the page is shown only with a valid API address, and only at / by GET", async () => {
-    for (const bad of [undefined, "", "https://api.example/", "https://api.example/x", "javascript:alert(1)", "*", "http://api.example", "https://API.example"])
-      expect((await open(bad)).status).toBe(503);
-    expect((await open("https://api.example", "https://page.example/other")).status).toBe(404);
-    expect((await open("https://api.example", "https://page.example/", { method: "POST" })).status).toBe(404);
-    const response = await open("https://api.example");
-    expect(response.status).toBe(200);
-    const csp = response.headers.get("Content-Security-Policy");
-    const nonce = csp.match(/script-src 'nonce-([0-9a-f]{32})'/)[1];
-    expect(csp).toBe(`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src https://api.example; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
-    expect(response.headers.get("X-Frame-Options")).toBe("DENY");
-    expect(response.headers.get("Cache-Control")).toBe("no-store");
-    const html = await response.text();
-    expect(html.match(/<script nonce="([0-9a-f]{32})">/)[1]).toBe(nonce);
-    expect(html.match(/<\/script>/g)).toHaveLength(1);
-    // A new nonce each time.
-    expect((await open("https://api.example")).headers.get("Content-Security-Policy")).not.toContain(nonce);
+  test("the page talks only to the verification Worker, named the same in the code and the policy", async () => {
+    const code = await readFile("auth-test/page.js", "utf8");
+    const origin = code.match(/^export const API_ORIGIN = "([^"]+)";$/m)[1];
+    // A plain https origin, written the way browsers report it (no path, port or slash).
+    expect(new URL(origin).origin).toBe(origin);
+    expect(origin).toMatch(/^https:\/\/coaching-l-auth-poc\.[a-z0-9-]+\.workers\.dev$/);
+    const html = await readFile("auth-test/index.html", "utf8");
+    const policy = html.match(/content="(default-src[^"]+)"/)[1];
+    expect(policy).toBe(`default-src 'none'; script-src 'self'; style-src 'self'; connect-src ${origin}; base-uri 'none'; form-action 'none'`);
+    // It uses the same browser-side code as the tests above, not a copy.
+    expect(code).toContain('import { createAuthClient } from "../workers/auth-poc/client.js";');
+    // Not part of the app: not in the offline cache, not linked from the app's page.
+    expect(await readFile("sw.js", "utf8")).not.toContain("auth-test");
+    expect(await readFile("index.html", "utf8")).not.toContain("auth-test");
   });
 });
 
@@ -411,14 +398,19 @@ test.describe("sign-in window and API call in a browser", () => {
   let outside, outsideOrigin, outsideHits = 0; // a local server the browser must not reach
   let apiSettings = {}; // per test: settings the stand-in Worker runs with
   let apiMethods = []; // methods of the /api/ requests that reached the Worker
+  let apiHtmlAnswer = false; // when set, the API answers 200 with an HTML page
+  const REAL_API = "https://coaching-l-auth-poc.hitch1126.workers.dev";
 
   test.beforeAll(async () => {
     const clientCode = await readFile("workers/auth-poc/client.js");
     app = createServer(async (req, res) => {
-      if (req.url === "/test-page") {
-        // The test page Worker, as deployed, pointed at the stand-in API Worker.
-        const response = await testPage.fetch(new Request(`${appOrigin}/`), { API_ORIGIN: apiOrigin });
-        return res.writeHead(response.status, Object.fromEntries(response.headers)).end(await response.text());
+      // The test page as published, pointed at the stand-in Worker instead of the real one.
+      const published = { "/auth-test/": "auth-test/index.html", "/auth-test/page.js": "auth-test/page.js",
+        "/auth-test/page.css": "auth-test/page.css", "/workers/auth-poc/client.js": "workers/auth-poc/client.js" };
+      if (published[req.url]) {
+        const text = (await readFile(published[req.url], "utf8")).split(REAL_API).join(apiOrigin);
+        const type = req.url.endsWith(".js") ? "text/javascript" : req.url.endsWith(".css") ? "text/css" : "text/html";
+        return res.writeHead(200, { "Content-Type": `${type}; charset=utf-8` }).end(text);
       }
       if (req.url === "/client.js") return res.writeHead(200, { "Content-Type": "text/javascript" }).end(clientCode);
       res.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><button id="in">ログイン</button>
@@ -429,6 +421,9 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
 </script>`.replace('"API_ORIGIN"', () => JSON.stringify(apiOrigin)));
     });
     api = createServer(async (req, res) => {
+      // An API that answers 200 with something other than the Worker's JSON.
+      if (apiHtmlAnswer && req.method === "POST" && req.url.startsWith("/api/"))
+        return res.writeHead(200, { "Content-Type": "text/html", "Access-Control-Allow-Origin": appOrigin }).end("<p>hello</p>");
       // Plays Cloudflare's part: Access in front of /auth/* only, adding its signed token.
       // Its login page is a local stand-in, so the browser never leaves this machine.
       if (req.url.startsWith("/mock-login")) return res.writeHead(200, { "Content-Type": "text/html" }).end("<p>Access login (stand-in)</p>");
@@ -487,6 +482,7 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
     outsideHits = 0;
     apiSettings = {};
     apiMethods = [];
+    apiHtmlAnswer = false;
     const allowed = (url) => [appOrigin, apiOrigin].includes(new URL(url).origin);
     await context.route("**/*", async (route) => {
       const url = route.request().url();
@@ -647,14 +643,17 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
 
   test("the test page signs in through the window and reports each API answer in Japanese", async ({ page }) => {
     accessUser = USER;
-    // A Content-Security-Policy that blocked the page's own script or style would show here.
+    // A Content-Security-Policy that blocked the page's own files would show here. The only
+    // error allowed is the browser's log of the one expected 503 answer.
     const problems = [];
-    // (The browser also logs the expected 503 answer below; that line is not a problem.)
     page.on("console", (message) => {
-      if (message.type() === "error" && !message.text().startsWith("Failed to load resource")) problems.push(message.text());
+      if (message.type() !== "error") return;
+      const expected = message.text().includes("status of 503") && message.location().url === `${apiOrigin}/api/check`;
+      if (!expected) problems.push(message.text());
     });
     page.on("pageerror", (error) => problems.push(error.message));
-    await page.goto(`${appOrigin}/test-page`);
+    const leftovers = () => page.evaluate(() => [localStorage.length, sessionStorage.length, document.cookie, location.search, location.hash]);
+    await page.goto(`${appOrigin}/auth-test/`);
     expect(await page.locator("#result").evaluate((el) => getComputedStyle(el).borderRadius)).not.toBe("0px");
     await expect(page.locator("#state")).toHaveText("ログインしていません");
     await page.locator("#call").click();
@@ -668,12 +667,31 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
     apiSettings = { UPSTREAM_URL: "" };
     await page.locator("#call").click();
     await expect(page.locator("#result")).toContainText("上流（翻訳API）は未設定のため");
+    // A 200 that is not the Worker's answer is not taken for success.
+    apiHtmlAnswer = true;
+    await page.locator("#call").click();
+    await expect(page.locator("#result")).toHaveText("想定外の応答です（200 ）。");
     expect(calls.upstream).toHaveLength(1);
+    // Signed in, the token is still only in memory.
+    expect(await leftovers()).toEqual([0, 0, "", "", ""]);
     await page.locator("#out").click();
     await expect(page.locator("#state")).toHaveText("ログインしていません");
     await page.locator("#call").click();
     await expect(page.locator("#result")).toHaveText("先にログインしてください。");
-    expect(await page.evaluate(() => [localStorage.length, sessionStorage.length, document.cookie, location.search])).toEqual([0, 0, "", ""]);
+    expect(await leftovers()).toEqual([0, 0, "", "", ""]);
     expect(problems).toEqual([]);
+  });
+
+  test("on the test page, an expired sign-in shows as signed out", async ({ page }) => {
+    accessUser = USER;
+    await page.goto(`${appOrigin}/auth-test/`);
+    await Promise.all([page.waitForEvent("popup", { timeout: 10000 }), page.locator("#in").click()]);
+    await expect(page.locator("#state")).toHaveText("ログイン中");
+    // Two hours later: past the token's expiry (10 minutes in these tests).
+    await page.evaluate(() => { const real = Date.now; Date.now = () => real() + 2 * 3600 * 1000; });
+    await page.locator("#call").click();
+    await expect(page.locator("#result")).toHaveText("先にログインしてください。");
+    await expect(page.locator("#state")).toHaveText("ログインしていません");
+    expect(calls.upstream).toHaveLength(0);
   });
 });
