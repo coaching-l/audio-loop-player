@@ -5,16 +5,20 @@ import { makeWav } from "./fixtures/make-audio.mjs";
 const TOKEN = "test-header.test-claims.test-signature";
 // Plays the Worker's sign-in window: Access has signed the user in, and the page hands the
 // token to the app that opened it (as workers/translation/worker.js does), for its state.
-async function fakeSignIn(page, gate = Promise.resolve()) {
+// With manual, the window waits until the test calls window.finish() in it (the page itself
+// is served at once: a window whose page never arrives is not reported as a popup).
+async function fakeSignIn(page, { manual = false } = {}) {
   const opened = [];
   // On the context: the sign-in window is a page of its own.
   await page.context().route((url) => url.pathname === "/auth/handoff", async (route) => {
     opened.push(new URL(route.request().url()).searchParams.get("state"));
-    await gate;
     return route.fulfill({ contentType: "text/html", body: `<!doctype html><script>
-const state = new URL(location.href).searchParams.get("state");
-opener.postMessage({ type: "audio-loop-auth", state, token: ${JSON.stringify(TOKEN)}, exp: Math.floor(Date.now() / 1000) + 600 }, location.origin);
-close();
+window.finish = () => {
+  const state = new URL(location.href).searchParams.get("state");
+  opener.postMessage({ type: "audio-loop-auth", state, token: ${JSON.stringify(TOKEN)}, exp: Math.floor(Date.now() / 1000) + 600 }, location.origin);
+  close();
+};
+if (!${manual}) window.finish();
 </script>` });
   });
   return opened;
@@ -92,8 +96,7 @@ test("a sign-in the Worker no longer accepts asks to sign in again; a blocked us
     contentType: "text/javascript",
     body: `export const CONTEXT_TRANSLATION_URL = new URL(${JSON.stringify(TEST_PATH)}, location.href).href;`,
   }));
-  let release;
-  const opened = await fakeSignIn(page, new Promise((resolve) => { release = resolve; }));
+  const opened = await fakeSignIn(page, { manual: true });
   const answers = [];
   let next = { status: 401, json: { error: "unauthenticated" } };
   await page.route(`**${TEST_PATH}`, route => {
@@ -119,15 +122,15 @@ test("a sign-in the Worker no longer accepts asks to sign in again; a blocked us
     delete document.hidden;
   });
   await expect(page.locator("#translation-dialog")).toBeVisible();
-  release();
-  await popup.waitForEvent("close").catch(() => {});
+  await popup.evaluate(() => window.finish());
   // The Worker answers 401 (say, the session ended): sign in again, no retry button.
   await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。");
   await expect(page.locator("#translation-sign-in")).toBeVisible();
   expect(answers).toEqual([401]);
   // A blocked user: told plainly, with the retry button (not another sign-in).
   next = { status: 403, json: { error: "not_allowed" } };
-  await Promise.all([page.waitForEvent("popup"), page.locator("#translation-sign-in-button").click()]);
+  const [again] = await Promise.all([page.waitForEvent("popup"), page.locator("#translation-sign-in-button").click()]);
+  await again.evaluate(() => window.finish());
   await expect(page.locator("#translation-status")).toHaveText("このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。");
   await expect(page.locator("#translation-sign-in")).toBeHidden();
   await expect(page.locator("#translation-retry")).toBeVisible();
