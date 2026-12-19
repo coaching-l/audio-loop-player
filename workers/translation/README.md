@@ -19,8 +19,10 @@
 1. Workers FreeのCloudflareアカウントで、このディレクトリの `wrangler.jsonc` を使い `npx wrangler deploy`。初期状態は `ENABLED=false`。
 2. Cloudflareの当該Workerの設定で、シークレット `DEEPL_API_KEY` にDeepLキーを登録する。開発環境のHTTPシークレットは自動ではWorkerへ移らない。キーをGitHub・ブラウザ資産・チャットへ記載しない。
 3. レート制限バインディング `TRANSLATION_RATE` が10要求/60秒で配置されていることを確認。これはIP・Cloudflare拠点単位であり、認証やアカウント全体の課金制限ではない。CORSも認証ではない。DeepL側の無料契約の上限が総消費の上限となる。無料クレジット後に有料へ自動移行する契約では有効化しない。
-4. `ENABLED=true` に変更し、公開元から `/translate` の正常応答と上限時の停止を確認する。
-5. ルートの `translation-config.js` の `CONTEXT_TRANSLATION_URL` に正確なWorkerのHTTPS URL（末尾 `/translate`）を設定。`index.html` のCSP `connect-src` にそのホストだけを追加する。`npm run bump-shell` と翻訳・リリーステストの後にアプリを公開する。
+4. Accessで、このWorkerの `/auth/*` だけを保護するself-hostedアプリを作り（ログイン方法はワンタイムPIN、ポリシーで利用者のメールを許可、セッション7日）、その「Application Audience (AUD) Tag」を控える。Worker全体をAccessで保護する設定（Protect this Worker behind Access）は使わない（`/translate` に届かなくなる）。
+5. 変数 `TEAM_DOMAIN`・`ACCESS_AUD` を設定する（どちらかが空なら503で翻訳しない）。`BLOCKED_EMAILS` は空のまま。
+6. `ENABLED=true` に変更し、未ログインの `/translate` が401になること、アプリでログインして翻訳できること、上限時の停止を確認する。
+7. ルートの `translation-config.js` の `CONTEXT_TRANSLATION_URL` に正確なWorkerのHTTPS URL（末尾 `/translate`）を設定。`index.html` のCSP `connect-src` にそのホストだけを追加する。`npm run bump-shell` と翻訳・リリーステストの後にアプリを公開する。
 
 未設定時は従来のMyMemoryを使う。有効化後の失敗時にMyMemoryや有料APIへ自動で切り替えない。Workerは有効化済み。DeepLキー登録・公開接続URL設定・英語中国語の実接続を確認済み。
 

@@ -33,9 +33,17 @@ export function setupTranslation({ context, save }) {
     request?.abort();
     request = null;
   }
+  // A sign-in started for a dialog ends with it: its late answer must not translate a
+  // sentence the user did not ask for, and the button must work again next time.
+  function cancelSignIn() {
+    if (!signingIn) return;
+    signingIn = null;
+    auth.cancelSignIn();
+  }
   function close() {
     cancelPress();
     cancelRequest();
+    cancelSignIn();
     active = null;
     if (dialog.open) dialog.close();
   }
@@ -101,6 +109,7 @@ export function setupTranslation({ context, save }) {
     const sentence = now?.transcript.sentences[Number(button?.dataset.index)];
     if (!sentence) return;
     cancelRequest();
+    cancelSignIn();
     active = { key: now.key, script: now.transcript.text, source: sentence.text, context: sentenceContext(now.transcript.sentences, Number(button.dataset.index)) };
     domain.value = now.transcript.translationDomain || "coaching";
     language.value = list.lang === "zh-CN" ? "zh-CN" : "en";
@@ -152,7 +161,7 @@ export function setupTranslation({ context, save }) {
     open(list.querySelector(".is-selected") || list.querySelector(".is-current") || list.querySelector(".sentence")));
   $("translation-close").addEventListener("click", close);
   dialog.addEventListener("cancel", close);
-  dialog.addEventListener("close", () => { if (!dialog.open) { cancelRequest(); active = null; } });
+  dialog.addEventListener("close", () => { if (!dialog.open) { cancelRequest(); cancelSignIn(); active = null; } });
   language.addEventListener("change", () => void translate());
   domain.addEventListener("change", () => {
     const now = context();
@@ -163,23 +172,28 @@ export function setupTranslation({ context, save }) {
   const signInMessages = {
     popup_blocked: "ログイン用の小窓を開けませんでした。ポップアップを許可してから、もう一度お試しください。",
     timeout: "ログインが完了しませんでした。もう一度お試しください。",
+    not_allowed: "このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。",
   };
   signInButton.addEventListener("click", () => {
-    // Opened right here in the tap, with nothing awaited first, so it is not blocked.
-    const attempt = auth.signIn();
+    if (!active) return;
+    // Opened right here in the tap, with nothing awaited first, so it is not blocked. A
+    // second tap starts over in the same window (the first attempt is then ignored), so a
+    // sign-in window closed halfway never leaves the button stuck.
+    const attempt = { promise: auth.signIn(), target: active };
     signingIn = attempt;
-    signInButton.disabled = true;
     status.textContent = "小窓でログインしてください…";
-    attempt.then(() => {
+    attempt.promise.then(() => {
       if (signingIn !== attempt) return;
+      signingIn = null;
       signInBox.hidden = true;
-      if (dialog.open && active) void translate();
+      // Only the sentence the sign-in was started for.
+      if (dialog.open && active === attempt.target) void translate();
     }, (error) => {
-      if (signingIn !== attempt || !dialog.open) return;
+      if (signingIn !== attempt) return;
+      signingIn = null;
+      if (!dialog.open) return;
       status.textContent = signInMessages[error.message] || "ログインできませんでした。もう一度お試しください。";
-    }).finally(() => {
-      if (signingIn === attempt) signingIn = null;
-      signInButton.disabled = false;
+      if (error.message === "not_allowed") signInBox.hidden = true;
     });
   });
   // On a phone the sign-in window is another tab, which hides this page: keep the dialog

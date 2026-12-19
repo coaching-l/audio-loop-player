@@ -35,7 +35,8 @@ const claims = (extra = {}) => ({
 
 let accessKey, strangerKey;
 let keysAvailable = true;
-const calls = { deepl: [], keys: 0, unexpected: [] };
+let keysAnswer = null; // when set, the key address answers this instead
+const calls = { deepl: [], keys: 0, unexpected: [], keyRedirects: [] };
 const realFetch = globalThis.fetch;
 function fakeNetwork(input, init) {
   const url = typeof input === "string" ? input : input.url;
@@ -43,6 +44,8 @@ function fakeNetwork(input, init) {
     return Promise.reject(new TypeError(`Invalid redirect value: ${init.redirect}`));
   if (url === `${TEAM}/cdn-cgi/access/certs`) {
     calls.keys++;
+    calls.keyRedirects.push(init?.redirect);
+    if (keysAnswer) return Promise.resolve(keysAnswer());
     return Promise.resolve(keysAvailable ? Response.json({ keys: [accessKey.jwk] }) : new Response("down", { status: 500 }));
   }
   if (url === DEEPL) {
@@ -61,12 +64,16 @@ test.beforeEach(() => {
   calls.deepl = [];
   calls.keys = 0;
   calls.unexpected = [];
+  calls.keyRedirects = [];
   keysAvailable = true;
+  keysAnswer = null;
   resetKeyCacheForTests();
   globalThis.fetch = fakeNetwork;
 });
 test.afterEach(() => {
   globalThis.fetch = realFetch;
+  // The keys are never fetched following a redirect (it could lead anywhere).
+  expect(calls.keyRedirects.every((mode) => mode === "manual")).toBe(true);
   expect(calls.unexpected).toEqual([]);
 });
 
@@ -190,11 +197,24 @@ test("the sign-in hand-off gives the token only to a verified user, only to the 
   expect(html).toContain(`window.opener.postMessage(data, ${JSON.stringify(APP)})`);
   expect(html).toContain(token);
   expect(html.match(/<\/script>/g)).toHaveLength(1);
+  // The page's only script carries the nonce the policy allows.
+  expect(html).toContain(`<script nonce="${csp.match(/nonce-([0-9a-f]{32})/)[1]}">`);
   // No Origin header on a navigation: the hand-off does not depend on it.
   expect((await worker.fetch(handoff(undefined), env())).status).toBe(401);
   expect((await worker.fetch(handoff(await sign(claims(), strangerKey)), env())).status).toBe(401);
   expect((await worker.fetch(handoff(token, "short"), env())).status).toBe(400);
-  expect((await worker.fetch(handoff(token), env({ BLOCKED_EMAILS: USER }))).status).toBe(403);
+  // A blocked user gets a page that tells them, and the app only the refusal: no token.
+  const refused = await worker.fetch(handoff(token), env({ BLOCKED_EMAILS: USER }));
+  expect(refused.status).toBe(403);
+  const refusedCsp = refused.headers.get("Content-Security-Policy");
+  const refusedHtml = await refused.text();
+  expect(refusedHtml).toContain("このメールアドレスでは翻訳を利用できません");
+  expect(refusedHtml).toContain(`"error":"not_allowed"`);
+  expect(refusedHtml).toContain(`"state":"${"s".repeat(32)}"`);
+  expect(refusedHtml).toContain(`window.opener.postMessage(data, ${JSON.stringify(APP)})`);
+  expect(refusedHtml).toContain(`<script nonce="${refusedCsp.match(/nonce-([0-9a-f]{32})/)[1]}">`);
+  expect(refusedHtml).not.toContain(token.split(".")[2]);
+  expect(refusedHtml).not.toContain("eyJ");
   for (const extra of [{ ENABLED: "false" }, { ACCESS_AUD: "" }, { ALLOWED_ORIGIN: "*" }, { ALLOWED_ORIGIN: "https://tools.coaching-l.net/" }])
     expect((await worker.fetch(handoff(token), env(extra))).status, JSON.stringify(extra)).toBe(503);
   keysAvailable = false;
@@ -215,4 +235,50 @@ test("cache identity changes with language, adjacent text and domain", () => {
   for (const variant of [{ ...c, before: "changed" }, { ...c, after: "changed" }, { ...c, domain: "general" }])
     expect(contextKey("target", "en", c)).not.toBe(contextKey("target", "en", variant));
   expect(contextKey("target", "en", c)).not.toBe(contextKey("target", "zh-CN", c));
+});
+
+test("keys that cannot be used are not kept: the Worker refuses, then recovers after a minute", async () => {
+  const token = await sign(claims(), accessKey);
+  const realNow = Date.now;
+  let shift = 0;
+  Date.now = () => realNow() + shift;
+  try {
+    // A redirect is refused even if it carries the right keys.
+    keysAnswer = () => Response.json({ keys: [accessKey.jwk] }, { status: 302, headers: { Location: "https://elsewhere.example/certs" } });
+    expect((await worker.fetch(translate(token), env())).status).toBe(503);
+    // An empty list, and a key with the right id but no usable numbers: refused (503,
+    // not 401), and fetched again once a minute has passed.
+    for (const keys of [[], [{ kid: "key-1", kty: "RSA" }], [{ kid: "key-1", kty: "RSA", n: "AA", e: "AQAB" }]]) {
+      shift += 61 * 1000;
+      keysAnswer = () => Response.json({ keys });
+      const broken = await worker.fetch(translate(token), env());
+      expect([broken.status, await broken.json()], JSON.stringify(keys)).toEqual([503, { error: "unavailable" }]);
+    }
+    expect(calls.keys).toBe(4);
+    // Fixed at the source: the next request a minute later translates (not 10 minutes).
+    keysAnswer = null;
+    expect((await worker.fetch(translate(token), env())).status).toBe(503); // too soon
+    shift += 61 * 1000;
+    expect((await worker.fetch(translate(token), env())).status).toBe(200);
+    expect(calls.keys).toBe(5);
+    expect(calls.deepl).toHaveLength(1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("a rate limit that fails, or a body that breaks off, gets a plain answer", async () => {
+  const token = await sign(claims(), accessKey);
+  const failing = env({ TRANSLATION_RATE: { limit: async () => { throw new Error("internal detail"); } } });
+  const limit = await worker.fetch(translate(token), failing);
+  expect([limit.status, await limit.json()]).toEqual([503, { error: "unavailable" }]);
+  const broken = new Request("https://translation.example.workers.dev/translate", {
+    method: "POST",
+    headers: { Origin: APP, "Content-Type": "application/json", "CF-Connecting-IP": "192.0.2.1", Authorization: `Bearer ${token}` },
+    body: new ReadableStream({ pull(controller) { controller.error(new Error("internal detail")); } }),
+    duplex: "half",
+  });
+  const cut = await worker.fetch(broken, env());
+  expect([cut.status, await cut.json()]).toEqual([400, {}]);
+  expect(calls.deepl).toHaveLength(0);
 });

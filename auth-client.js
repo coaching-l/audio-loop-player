@@ -41,6 +41,8 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
         if (event.origin !== apiOrigin || event.source !== popup) return;
         const data = event.data;
         if (data?.type !== "audio-loop-auth" || data.state !== state) return;
+        // Signed in, but this user may not use the API: no token comes, only the refusal.
+        if (data.error === "not_allowed") return finish(new Error("not_allowed"));
         if (typeof data.token !== "string" || typeof data.exp !== "number") return;
         session = { token: data.token, exp: data.exp };
         finish();
@@ -49,8 +51,13 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
     });
   }
 
+  // Stops waiting for a sign-in (its late answer is then ignored) but keeps a session.
+  function cancelSignIn(reason = "cancelled") {
+    waiting?.cancel(new Error(reason));
+  }
+
   function signOut() {
-    waiting?.cancel(new Error("signed_out"));
+    cancelSignIn("signed_out");
     session = null;
   }
 
@@ -71,5 +78,5 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
     return response;
   }
 
-  return { signIn, signOut, call, signedIn };
+  return { signIn, cancelSignIn, signOut, call, signedIn };
 }

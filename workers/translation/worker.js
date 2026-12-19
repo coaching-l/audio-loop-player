@@ -73,7 +73,27 @@ function loadKeys(entry, url) {
       });
       const body = response.ok ? await response.json() : null;
       if (!Array.isArray(body?.keys)) throw new Error("keys_unavailable");
-      entry.keys = body.keys.filter((k) => k?.kty === "RSA" && typeof k.kid === "string");
+      // Only keys that import as RSA public keys are kept. None usable is a failed fetch
+      // (503, tried again after KEYS_RETRY), never a cached empty or broken key list.
+      const keys = [];
+      for (const k of body.keys.slice(0, 20)) {
+        if (k?.kty !== "RSA" || typeof k.kid !== "string" || typeof k.n !== "string" || typeof k.e !== "string") continue;
+        if (k.n.length < 342) continue; // under 2048 bits: not a key Access would use
+        try {
+          const key = await crypto.subtle.importKey(
+            "jwk",
+            { kty: "RSA", n: k.n, e: k.e, alg: "RS256", ext: true },
+            { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+            false,
+            ["verify"],
+          );
+          keys.push({ kid: k.kid, key });
+        } catch {
+          // Not a usable key: skipped.
+        }
+      }
+      if (!keys.length) throw new Error("keys_unavailable");
+      entry.keys = keys;
       entry.fetched = Date.now();
     } catch {
       throw new Error("keys_unavailable");
@@ -99,14 +119,7 @@ async function publicKey(config, kid) {
     else if (!fresh()) throw new Error("keys_unavailable");
     key = find();
   }
-  if (!key) return null;
-  return crypto.subtle.importKey(
-    "jwk",
-    { kty: "RSA", n: key.n, e: key.e, alg: "RS256", ext: true },
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["verify"],
-  );
+  return key ? key.key : null;
 }
 
 // Returns { email, sub, exp } for a valid Access application token, or a reason it is not.
@@ -159,16 +172,30 @@ const safeHeaders = {
   "X-Content-Type-Options": "nosniff",
 };
 
-function handoffPage(app, state, token, exp, nonce) {
+// The sign-in window's page: hands the app either the token or, for a refused user, only
+// the refusal (no token), and closes. The message is in Japanese for whoever sees it.
+function handoffPage(app, message, nonce, status) {
   // JSON inside a script: escape "<" so the page cannot be closed early.
-  const data = JSON.stringify({ type: "audio-loop-auth", state, token, exp }).replace(/</g, "\\u003c");
-  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>ログイン</title><p id="m">ログインしました。このウィンドウを閉じています…</p>
+  const data = JSON.stringify(message).replace(/</g, "\\u003c");
+  const text = message.error
+    ? "このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。"
+    : "ログインしました。このウィンドウを閉じています…";
+  const body = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>ログイン</title><p id="m">${text}</p>
 <script nonce="${nonce}">
 const data = ${data};
 if (window.opener) { window.opener.postMessage(data, ${JSON.stringify(app)}); window.close(); }
-else document.getElementById("m").textContent = "元の画面に戻れませんでした。このウィンドウを閉じて、アプリからもう一度ログインしてください。";
+else if (!data.error) document.getElementById("m").textContent = "元の画面に戻れませんでした。このウィンドウを閉じて、アプリからもう一度ログインしてください。";
 </script>`;
+  return new Response(body, {
+    status,
+    headers: {
+      ...safeHeaders,
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      "X-Frame-Options": "DENY",
+    },
+  });
 }
 
 // The sign-in window's last stop. Access guards this path; the token is verified anyway,
@@ -182,17 +209,12 @@ async function handoff(request, env) {
   if (!STATE.test(state)) return fail(400, "state");
   const token = request.headers.get("Cf-Access-Jwt-Assertion");
   const result = await verifyAccessToken(token, config);
-  if (result.error === "not_allowed") return fail(403, "not_allowed");
-  if (result.error) return fail(401, "unauthenticated");
   const nonce = crypto.randomUUID().replace(/-/g, "");
-  return new Response(handoffPage(app, state, token, result.exp, nonce), {
-    headers: {
-      ...safeHeaders,
-      "Content-Type": "text/html; charset=utf-8",
-      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
-      "X-Frame-Options": "DENY",
-    },
-  });
+  // Signed in through Access but on BLOCKED_EMAILS: tell the user and the app (no token).
+  if (result.error === "not_allowed")
+    return handoffPage(app, { type: "audio-loop-auth", state, error: "not_allowed" }, nonce, 403);
+  if (result.error) return fail(401, "unauthenticated");
+  return handoffPage(app, { type: "audio-loop-auth", state, token, exp: result.exp }, nonce, 200);
 }
 
 export default {
@@ -231,19 +253,28 @@ export default {
     if (!request.headers.get("Content-Type")?.startsWith("application/json")) return reply(415);
     // Enforce limits before calling the paid-capable upstream. Free endpoint only.
     const ip = request.headers.get("CF-Connecting-IP");
-    if (!ip || !(await env.TRANSLATION_RATE.limit({ key: ip })).success) return reply(429);
-    const reader = request.body?.getReader();
-    if (!reader) return reply(400);
-    const chunks = []; let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 24000) { await reader.cancel(); return reply(413); }
-      chunks.push(value);
+    if (!ip) return reply(429);
+    let limited;
+    try {
+      limited = !(await env.TRANSLATION_RATE.limit({ key: ip })).success;
+    } catch {
+      return reply(503, { error: "unavailable" }); // the limit cannot be checked: refuse
     }
+    if (limited) return reply(429);
     let data;
-    try { data = JSON.parse(await new Blob(chunks).text()); } catch { return reply(400); }
+    try {
+      const reader = request.body?.getReader();
+      if (!reader) return reply(400);
+      const chunks = []; let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 24000) { await reader.cancel().catch(() => {}); return reply(413); }
+        chunks.push(value);
+      }
+      data = JSON.parse(await new Blob(chunks).text());
+    } catch { return reply(400); }
     if (!data || typeof data !== "object") return reply(400);
     const { source, language, before = "", after = "", domain } = data;
     if (!["en", "zh-CN"].includes(language) || !["general", "coaching"].includes(domain) ||
