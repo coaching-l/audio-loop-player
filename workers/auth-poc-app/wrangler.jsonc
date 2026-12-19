@@ -1,0 +1,11 @@
+// Verification only: the test page for the sign-in check. Deployed by the administrator
+// (dashboard paste), never to the production translation Worker or the app's site.
+{
+  "name": "coaching-l-auth-poc-app",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-13",
+  // Empty keeps the page off ("設定が未完了です").
+  "vars": { "API_ORIGIN": "" },
+  "workers_dev": true,
+  "observability": { "enabled": false }
+}
