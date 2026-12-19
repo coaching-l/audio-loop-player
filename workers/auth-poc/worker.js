@@ -235,7 +235,7 @@ async function readJson(request) {
 // Stand-in for a paid API: called only with a verified, allowed identity. The identity
 // (sub, email) is what a later usage ledger would be keyed on.
 async function callUpstream(config, identity, data, env) {
-  if (!/^https:\/\//.test(config.upstream) || !env.UPSTREAM_KEY) return { status: 503, error: "disabled" };
+  if (!/^https:\/\//.test(config.upstream) || !env.UPSTREAM_KEY) return { status: 503, error: "no_upstream" };
   const response = await fetch(config.upstream, {
     method: "POST",
     redirect: "manual",

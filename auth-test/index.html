@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Verification only (sign-in check). Not linked from the app; stores nothing. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://coaching-l-auth-poc.hitch1126.workers.dev; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>ログインの検証（テスト用）</title>
+    <link rel="stylesheet" href="./page.css" />
+  </head>
+  <body>
+    <h1>ログインの検証（テスト用）</h1>
+    <p>アプリ本体ではありません。教材や設定は扱いません。</p>
+    <p>状態：<strong id="state">ログインしていません</strong></p>
+    <button id="in" type="button">ログイン</button>
+    <button id="call" type="button">APIを呼ぶ（本人確認）</button>
+    <button id="out" type="button">ログアウト</button>
+    <p id="result" role="status" aria-live="polite"></p>
+    <script type="module" src="./page.js"></script>
+  </body>
+</html>
