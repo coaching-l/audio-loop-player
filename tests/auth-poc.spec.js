@@ -363,7 +363,7 @@ test.describe("test page files (Node only)", () => {
     expect(new URL(origin).origin).toBe(origin);
     expect(origin).toMatch(/^https:\/\/coaching-l-auth-poc\.[a-z0-9-]+\.workers\.dev$/);
     const html = await readFile("auth-test/index.html", "utf8");
-    const policy = html.match(/content="(default-src[^"]+)"/)[1];
+    const policy = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="(default-src[^"]+)"/)[1];
     expect(policy).toBe(`default-src 'none'; script-src 'self'; style-src 'self'; connect-src ${origin}; base-uri 'none'; form-action 'none'`);
     // It uses the same browser-side code as the tests above, not a copy.
     expect(code).toContain('import { createAuthClient } from "../workers/auth-poc/client.js";');
@@ -398,15 +398,19 @@ test.describe("sign-in window and API call in a browser", () => {
   let outside, outsideOrigin, outsideHits = 0; // a local server the browser must not reach
   let apiSettings = {}; // per test: settings the stand-in Worker runs with
   let apiMethods = []; // methods of the /api/ requests that reached the Worker
-  let apiHtmlAnswer = false; // when set, the API answers 200 with an HTML page
+  let apiOverride = null; // when set, the API answers this instead: { status, html? | error? }
+  let apiDelay = 0; // milliseconds before the API answers a call
+  let apiPosts = []; // status of each API call answered, in order
   const REAL_API = "https://coaching-l-auth-poc.hitch1126.workers.dev";
 
   test.beforeAll(async () => {
     const clientCode = await readFile("workers/auth-poc/client.js");
     app = createServer(async (req, res) => {
       // The test page as published, pointed at the stand-in Worker instead of the real one.
-      const published = { "/auth-test/": "auth-test/index.html", "/auth-test/page.js": "auth-test/page.js",
-        "/auth-test/page.css": "auth-test/page.css", "/workers/auth-poc/client.js": "workers/auth-poc/client.js" };
+      // Served under the same path as on GitHub Pages, so a link that only works at the
+      // site's root would fail here too.
+      const files = ["auth-test/index.html", "auth-test/page.js", "auth-test/page.css", "workers/auth-poc/client.js"];
+      const published = Object.fromEntries(files.map((file) => [`/audio-loop-player/${file.replace(/index\.html$/, "")}`, file]));
       if (published[req.url]) {
         const text = (await readFile(published[req.url], "utf8")).split(REAL_API).join(apiOrigin);
         const type = req.url.endsWith(".js") ? "text/javascript" : req.url.endsWith(".css") ? "text/css" : "text/html";
@@ -421,9 +425,14 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
 </script>`.replace('"API_ORIGIN"', () => JSON.stringify(apiOrigin)));
     });
     api = createServer(async (req, res) => {
-      // An API that answers 200 with something other than the Worker's JSON.
-      if (apiHtmlAnswer && req.method === "POST" && req.url.startsWith("/api/"))
-        return res.writeHead(200, { "Content-Type": "text/html", "Access-Control-Allow-Origin": appOrigin }).end("<p>hello</p>");
+      const apiPost = req.method === "POST" && req.url.startsWith("/api/");
+      if (apiPost && apiDelay) await new Promise((resolve) => setTimeout(resolve, apiDelay));
+      // Answers that are not the Worker's own (a page of HTML, a late 401).
+      if (apiPost && apiOverride) {
+        apiPosts.push(apiOverride.status);
+        const headers = { "Content-Type": apiOverride.html ? "text/html" : "application/json", "Access-Control-Allow-Origin": appOrigin };
+        return res.writeHead(apiOverride.status, headers).end(apiOverride.html ?? JSON.stringify({ error: apiOverride.error }));
+      }
       // Plays Cloudflare's part: Access in front of /auth/* only, adding its signed token.
       // Its login page is a local stand-in, so the browser never leaves this machine.
       if (req.url.startsWith("/mock-login")) return res.writeHead(200, { "Content-Type": "text/html" }).end("<p>Access login (stand-in)</p>");
@@ -445,6 +454,7 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
       const response = await worker.fetch(new Request(apiOrigin + req.url, {
         method: req.method, headers, body: ["GET", "HEAD"].includes(req.method) ? undefined : Buffer.concat(chunks),
       }), env({ APP_ORIGIN: appOrigin, ...apiSettings }));
+      if (apiPost) apiPosts.push(response.status);
       res.writeHead(response.status, Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
     });
     await new Promise((resolve) => app.listen(0, "127.0.0.1", resolve));
@@ -482,7 +492,9 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
     outsideHits = 0;
     apiSettings = {};
     apiMethods = [];
-    apiHtmlAnswer = false;
+    apiOverride = null;
+    apiDelay = 0;
+    apiPosts = [];
     const allowed = (url) => [appOrigin, apiOrigin].includes(new URL(url).origin);
     await context.route("**/*", async (route) => {
       const url = route.request().url();
@@ -653,7 +665,7 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
     });
     page.on("pageerror", (error) => problems.push(error.message));
     const leftovers = () => page.evaluate(() => [localStorage.length, sessionStorage.length, document.cookie, location.search, location.hash]);
-    await page.goto(`${appOrigin}/auth-test/`);
+    await page.goto(`${appOrigin}/audio-loop-player/auth-test/`);
     expect(await page.locator("#result").evaluate((el) => getComputedStyle(el).borderRadius)).not.toBe("0px");
     await expect(page.locator("#state")).toHaveText("ログインしていません");
     await page.locator("#call").click();
@@ -668,7 +680,7 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
     await page.locator("#call").click();
     await expect(page.locator("#result")).toContainText("上流（翻訳API）は未設定のため");
     // A 200 that is not the Worker's answer is not taken for success.
-    apiHtmlAnswer = true;
+    apiOverride = { status: 200, html: "<p>hello</p>" };
     await page.locator("#call").click();
     await expect(page.locator("#result")).toHaveText("想定外の応答です（200 ）。");
     expect(calls.upstream).toHaveLength(1);
@@ -679,12 +691,55 @@ document.getElementById("in").onclick = () => { window.result = window.auth.sign
     await page.locator("#call").click();
     await expect(page.locator("#result")).toHaveText("先にログインしてください。");
     expect(await leftovers()).toEqual([0, 0, "", "", ""]);
+    // Each press called the API once: success, no upstream, the HTML page.
+    expect(apiPosts).toEqual([200, 503, 200]);
     expect(problems).toEqual([]);
+    // The page's policy is in force: a request to anywhere else is refused by the browser
+    // before it is sent (last, as the browser logs the refusal) (so the test's own blocking never sees it).
+    expect(await page.evaluate(async (url) => {
+      let refused = 0;
+      document.addEventListener("securitypolicyviolation", () => refused++);
+      await fetch(url).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return refused;
+    }, outsideOrigin)).toBe(1);
+  });
+
+  test("on the test page, a late answer does not overwrite a sign-out", async ({ page }) => {
+    accessUser = USER;
+    apiSettings = { UPSTREAM_URL: "" };
+    await page.goto(`${appOrigin}/audio-loop-player/auth-test/`);
+    await Promise.all([page.waitForEvent("popup", { timeout: 10000 }), page.locator("#in").click()]);
+    await expect(page.locator("#state")).toHaveText("ログイン中");
+    apiDelay = 800;
+    await page.locator("#call").click();
+    await page.locator("#out").click();
+    await expect.poll(() => apiPosts).toEqual([503]);
+    await page.waitForTimeout(300);
+    await expect(page.locator("#result")).toHaveText("ログアウトしました（このページが覚えていたログインを消しました）。");
+    await expect(page.locator("#state")).toHaveText("ログインしていません");
+  });
+
+  test("a late 401 for an earlier sign-in does not end a newer one", async ({ page }) => {
+    accessUser = USER;
+    await page.goto(appOrigin);
+    await Promise.all([page.waitForEvent("popup", { timeout: 10000 }), page.locator("#in").click()]);
+    expect(await page.evaluate(() => window.result)).toBe("ok");
+    apiOverride = { status: 401, error: "unauthenticated" };
+    apiDelay = 1500;
+    await page.evaluate(() => { window.pending = window.auth.call("/api/run", { text: "hi" }).then((r) => r.status); });
+    // Signed out and in again while that call is still waiting. (The sign-in window may
+    // still be open from the first time and is then reused, so no new popup is awaited.)
+    await page.evaluate(() => window.auth.signOut());
+    await page.locator("#in").click();
+    expect(await page.evaluate(() => window.result)).toBe("ok");
+    expect(await page.evaluate(() => window.pending)).toBe(401);
+    expect(await page.evaluate(() => window.auth.signedIn())).toBe(true);
   });
 
   test("on the test page, an expired sign-in shows as signed out", async ({ page }) => {
     accessUser = USER;
-    await page.goto(`${appOrigin}/auth-test/`);
+    await page.goto(`${appOrigin}/audio-loop-player/auth-test/`);
     await Promise.all([page.waitForEvent("popup", { timeout: 10000 }), page.locator("#in").click()]);
     await expect(page.locator("#state")).toHaveText("ログイン中");
     // Two hours later: past the token's expiry (10 minutes in these tests).

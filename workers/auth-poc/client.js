@@ -56,15 +56,17 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
 
   async function call(path, body) {
     if (!signedIn()) throw new Error("sign_in_required");
+    const used = session;
     const response = await fetch(`${apiOrigin}${path}`, {
       method: "POST",
       credentials: "omit",
       cache: "no-store",
       referrerPolicy: "no-referrer",
-      headers: { "Authorization": `Bearer ${session.token}`, "Content-Type": "application/json" },
+      headers: { "Authorization": `Bearer ${used.token}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (response.status === 401) session = null;
+    // Only the session this call used: a late 401 must not end a newer sign-in.
+    if (response.status === 401 && session === used) session = null;
     return response;
   }
 

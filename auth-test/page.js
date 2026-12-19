@@ -14,6 +14,8 @@ const show = (text, kind = "") => {
   $("result").textContent = text;
   $("result").className = kind;
 };
+// Bumped by each sign-in and sign-out, so a late answer does not overwrite what came after.
+let turn = 0;
 const refresh = () => {
   $("state").textContent = auth.signedIn() ? "ログイン中" : "ログインしていません";
 };
@@ -41,6 +43,7 @@ function explain(status, body) {
 }
 
 $("in").onclick = () => {
+  turn++;
   // Opened right here in the tap, with nothing awaited first, so it is not blocked.
   const signingIn = auth.signIn();
   show("ログイン中…（小窓でログインしてください）");
@@ -56,18 +59,22 @@ $("call").onclick = async () => {
     return show("先にログインしてください。", "ng");
   }
   show("確認中…");
+  const mine = turn;
   try {
     const response = await auth.call("/api/check", { text: "テスト" });
     const body = await response.json().catch(() => ({}));
+    if (mine !== turn) return;
     const [text, kind] = explain(response.status, body && typeof body === "object" ? body : {});
     show(text, kind);
   } catch {
+    if (mine !== turn) return;
     show("Workerと通信できませんでした。Workerの設定（APP_ORIGIN）が https://tools.coaching-l.net でない可能性があります。", "ng");
   }
   refresh();
 };
 
 $("out").onclick = () => {
+  turn++;
   auth.signOut();
   show("ログアウトしました（このページが覚えていたログインを消しました）。");
   refresh();
