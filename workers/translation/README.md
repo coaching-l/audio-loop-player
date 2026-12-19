@@ -16,6 +16,8 @@
 
 ## 配置
 
+### 初めて配置するとき
+
 1. Workers FreeのCloudflareアカウントで、このディレクトリの `wrangler.jsonc` を使い `npx wrangler deploy`。初期状態は `ENABLED=false`。
 2. Cloudflareの当該Workerの設定で、シークレット `DEEPL_API_KEY` にDeepLキーを登録する。開発環境のHTTPシークレットは自動ではWorkerへ移らない。キーをGitHub・ブラウザ資産・チャットへ記載しない。
 3. レート制限バインディング `TRANSLATION_RATE` が10要求/60秒で配置されていることを確認。これはIP・Cloudflare拠点単位であり、認証やアカウント全体の課金制限ではない。CORSも認証ではない。DeepL側の無料契約の上限が総消費の上限となる。無料クレジット後に有料へ自動移行する契約では有効化しない。
@@ -23,6 +25,18 @@
 5. 変数 `TEAM_DOMAIN`・`ACCESS_AUD` を設定する（どちらかが空なら503で翻訳しない）。`BLOCKED_EMAILS` は空のまま。
 6. `ENABLED=true` に変更し、未ログインの `/translate` が401になること、アプリでログインして翻訳できること、上限時の停止を確認する。
 7. ルートの `translation-config.js` の `CONTEXT_TRANSLATION_URL` に正確なWorkerのHTTPS URL（末尾 `/translate`）を設定。`index.html` のCSP `connect-src` にそのホストだけを追加する。`npm run bump-shell` と翻訳・リリーステストの後にアプリを公開する。
+
+### 今回の更新（ログインなしで動いている今のWorkerに、ログインを入れる）
+
+古いアプリにはログインの機能がなく、新しいアプリは古いWorkerではログインできない。上の手順6・7の順では確かめられないため、次の順にする（VALIDATION.mdの「切り替えの順序」と同じ）。
+
+1. 上の手順4のAccessのアプリを作り、AUDを控える。
+2. PRのレビューで問題がなくなった後、管理者がPRの最終版の `worker.js` をWorkerに貼り、`TEAM_DOMAIN`・`ACCESS_AUD` を設定する（`ENABLED` は `true` のまま、`BLOCKED_EMAILS` は空）。
+3. 未ログインの `/translate` が401になることを確かめる。
+4. 続けて管理者がGitHubでPRをマージする。
+5. アプリが新しい版になった後、iPhone・パソコンでログインして翻訳できることを確かめる。
+
+2から、利用者のアプリが新しい版になるまでは、古いアプリからの翻訳が失敗する。
 
 未設定時は従来のMyMemoryを使う。有効化後の失敗時にMyMemoryや有料APIへ自動で切り替えない。Workerは有効化済み。DeepLキー登録・公開接続URL設定・英語中国語の実接続を確認済み。
 

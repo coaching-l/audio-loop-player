@@ -78,7 +78,6 @@ function loadKeys(entry, url) {
       const keys = [];
       for (const k of body.keys.slice(0, 20)) {
         if (k?.kty !== "RSA" || typeof k.kid !== "string" || typeof k.n !== "string" || typeof k.e !== "string") continue;
-        if (k.n.length < 342) continue; // under 2048 bits: not a key Access would use
         try {
           const key = await crypto.subtle.importKey(
             "jwk",
@@ -87,6 +86,8 @@ function loadKeys(entry, url) {
             false,
             ["verify"],
           );
+          // The key's real size, not the text's length (leading zeros make it shorter).
+          if (!(key.algorithm.modulusLength >= 2048)) continue; // not a key Access would use
           keys.push({ kid: k.kid, key });
         } catch {
           // Not a usable key: skipped.

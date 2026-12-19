@@ -248,19 +248,24 @@ test("keys that cannot be used are not kept: the Worker refuses, then recovers a
     expect((await worker.fetch(translate(token), env())).status).toBe(503);
     // An empty list, and a key with the right id but no usable numbers: refused (503,
     // not 401), and fetched again once a minute has passed.
-    for (const keys of [[], [{ kid: "key-1", kty: "RSA" }], [{ kid: "key-1", kty: "RSA", n: "AA", e: "AQAB" }]]) {
+    // A key text as long as a 2048-bit key whose number starts with a zero byte: 2040 bits.
+    const short = Buffer.from(accessKey.jwk.n, "base64url");
+    short[0] = 0;
+    const weak = { ...accessKey.jwk, n: short.toString("base64url") };
+    expect(weak.n).toHaveLength(accessKey.jwk.n.length);
+    for (const keys of [[], [{ kid: "key-1", kty: "RSA" }], [{ kid: "key-1", kty: "RSA", n: "AA", e: "AQAB" }], [weak]]) {
       shift += 61 * 1000;
       keysAnswer = () => Response.json({ keys });
       const broken = await worker.fetch(translate(token), env());
       expect([broken.status, await broken.json()], JSON.stringify(keys)).toEqual([503, { error: "unavailable" }]);
     }
-    expect(calls.keys).toBe(4);
+    expect(calls.keys).toBe(5);
     // Fixed at the source: the next request a minute later translates (not 10 minutes).
     keysAnswer = null;
     expect((await worker.fetch(translate(token), env())).status).toBe(503); // too soon
     shift += 61 * 1000;
     expect((await worker.fetch(translate(token), env())).status).toBe(200);
-    expect(calls.keys).toBe(5);
+    expect(calls.keys).toBe(6);
     expect(calls.deepl).toHaveLength(1);
   } finally {
     Date.now = realNow;
