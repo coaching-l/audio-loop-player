@@ -1,3 +1,16 @@
 node_modules/
 test-results/
 playwright-report/
+
+# Local secrets: never commit. Keep only value-free samples (e.g. .dev.vars.example).
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+*.pem
+*.key
+*.p12
+# Wrangler's local state (can hold local copies of secrets and data)
+.wrangler/
