@@ -81,7 +81,7 @@
 - **設定と根拠**：先行調査の対象ドメインのゾーン照会は成功・結果0件、Accessアプリ照会は403。別アカウント・権限不足等を区別できず、Cloudflare管理でない／Accessが存在しないとは結論できない。確認できたWorker設定はworkers.dev有効、プレビュー無効。GitHub Pagesでの公開は確認済み。
 - **推奨対応**：対象アカウント、DNS管理、プロキシ、Pages経路、Zero Trust契約、既存Access、Worker単位の保護機能を確認する。ページ・API・代替URL・他アプリへの影響を図示し、変更が必要なら先に承認を得る。
 - **担当**：Claude Code（実装設計）、利用者（管理画面）、Codex（独立確認）。
-- **対応状況**：未確認。今回の文書化では再設定しない。
+- **対応状況**：確認済み（2026-12-20。下の記録）。DNS管理のアカウントは、今の方式では前提にしないため未確認のまま。
 - **2026-11-13の進捗（Claude Code、自己検証のみ）**：公式資料の原稿で、Worker単位／ホスト名・パス単位のAccess、`ctx.access` の制限、`Cf-Access-Jwt-Assertion` の検証方法、CORSと第三者Cookieの注意を確認。別サイトAPIでのCookie依存を避ける方式を [workers/auth-poc/](workers/auth-poc/README.md) で検証（モックの自動テストのみ）。実アカウントのゾーン・Zero Trust契約・パス単位Accessの適用・iPhone Safariでの小窓の戻りは未確認。
 - **2026-12-20の確認**：パス単位のAccess（self-hosted、`<翻訳Worker>/auth/*` だけ）をworkers.devに適用できた（管理者が設定）。iPhone・パソコンで、小窓からアプリへ戻れることを確認。DNS・公開URL・Pagesの経路は変えていない（同一オリジンの構成は採用せず）。現行版のWorkerの入口は3つ：`GET /auth/handoff`（Accessが付けたJWTを検証）、`OPTIONS /translate`（許可されたOriginだけに204、本人確認なし）、`POST /translate`（Bearerトークンを検証してから翻訳）。ほかのパスは、許可されたOriginなら404、それ以外は403。`/translate` はAccessの外だが、翻訳の要求（POST）はWorker自身がトークンを検証する。本番の `/translate` に認証なしでPOSTすると401（Codexが直接確認）。
 - **残り**：WorkerのバージョンURL（プレビュー）は、各バージョンのコードと設定で動く（Cloudflareの資料）。ログインを入れる前のバージョンには本人確認がないため、そのURLが今も使える状態だと、未認証で翻訳できる経路になりうる。→ 2026-12-20、管理者が翻訳Workerの設定画面（Settings → Worker URL）で、Preview（`*-<翻訳Worker>.workers.dev`）が**無効**であることを確認した（スクリーンショット。先行調査の時点と同じ）。有効なのは本番のURL（Production）だけ。今後プレビューURLを有効にするときは、古いバージョンが未認証の経路にならないか、先に確かめる。ドメインのDNS管理アカウントは、今の方式では前提にしないため未確認のまま。
