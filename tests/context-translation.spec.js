@@ -119,7 +119,7 @@ test("a sign-in the Worker no longer accepts asks to sign in again; a blocked us
   await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。");
   expect(answers).toEqual([]);
   const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator("#translation-sign-in-button").click()]);
-  await expect(page.locator("#translation-status")).toHaveText("小窓でログインしてください…");
+  await expect(page.locator("#translation-status")).toHaveText("小窓でログインしてください…（小窓が見えなくなったら、もう一度「ログイン」を押してください）");
   // On a phone the sign-in window is another tab and this page is hidden meanwhile: the
   // dialog stays open, so the translation can continue when the user comes back.
   await page.evaluate(() => {
@@ -178,7 +178,7 @@ test("a sign-in left halfway never translates another sentence and never blocks 
   const startSignIn = async () => {
     await expect(page.locator("#translation-sign-in-button")).toBeEnabled();
     const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator("#translation-sign-in-button").click()]);
-    await expect(page.locator("#translation-status")).toHaveText("小窓でログインしてください…");
+    await expect(page.locator("#translation-status")).toHaveText("小窓でログインしてください…（小窓が見えなくなったら、もう一度「ログイン」を押してください）");
     return popup;
   };
 
