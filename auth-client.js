@@ -1,4 +1,4 @@
-// Browser side of the verification (not loaded by the app yet).
+// Sign-in for the translation API (Cloudflare Access), used by the app and the test page.
 // The Access token lives only in this module's memory: not in localStorage, cookies, the
 // URL or the Service Worker cache. Reloading the page forgets it; signing in again is
 // quick while the Access session lasts (no new PIN).
@@ -41,6 +41,8 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
         if (event.origin !== apiOrigin || event.source !== popup) return;
         const data = event.data;
         if (data?.type !== "audio-loop-auth" || data.state !== state) return;
+        // Signed in, but this user may not use the API: no token comes, only the refusal.
+        if (data.error === "not_allowed") return finish(new Error("not_allowed"));
         if (typeof data.token !== "string" || typeof data.exp !== "number") return;
         session = { token: data.token, exp: data.exp };
         finish();
@@ -49,12 +51,17 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
     });
   }
 
+  // Stops waiting for a sign-in (its late answer is then ignored) but keeps a session.
+  function cancelSignIn(reason = "cancelled") {
+    waiting?.cancel(new Error(reason));
+  }
+
   function signOut() {
-    waiting?.cancel(new Error("signed_out"));
+    cancelSignIn("signed_out");
     session = null;
   }
 
-  async function call(path, body) {
+  async function call(path, body, { signal } = {}) {
     if (!signedIn()) throw new Error("sign_in_required");
     const used = session;
     const response = await fetch(`${apiOrigin}${path}`, {
@@ -64,11 +71,12 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
       referrerPolicy: "no-referrer",
       headers: { "Authorization": `Bearer ${used.token}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal,
     });
     // Only the session this call used: a late 401 must not end a newer sign-in.
     if (response.status === 401 && session === used) session = null;
     return response;
   }
 
-  return { signIn, signOut, call, signedIn };
+  return { signIn, cancelSignIn, signOut, call, signedIn };
 }

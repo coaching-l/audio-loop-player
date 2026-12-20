@@ -2,6 +2,39 @@ import { CONTEXT_TRANSLATION_URL } from "../translation-config.js";
 import { test, expect } from "@playwright/test";
 import { makeWav } from "./fixtures/make-audio.mjs";
 
+const TOKEN = "test-header.test-claims.test-signature";
+// Plays the Worker's sign-in window: Access has signed the user in, and the page hands the
+// token to the app that opened it (as workers/translation/worker.js does), for its state.
+// With manual, the window waits until the test calls window.finish() in it (the page itself
+// is served at once: a window whose page never arrives is not reported as a popup), or
+// window.refuse(): the Worker's answer for a user on BLOCKED_EMAILS (no token).
+async function fakeSignIn(page, { manual = false } = {}) {
+  const opened = [];
+  // On the context: the sign-in window is a page of its own.
+  await page.context().route((url) => url.pathname === "/auth/handoff", async (route) => {
+    opened.push(new URL(route.request().url()).searchParams.get("state"));
+    return route.fulfill({ contentType: "text/html", body: `<!doctype html><script>
+window.finish = () => {
+  const state = new URL(location.href).searchParams.get("state");
+  opener.postMessage({ type: "audio-loop-auth", state, token: ${JSON.stringify(TOKEN)}, exp: Math.floor(Date.now() / 1000) + 600 }, location.origin);
+  close();
+};
+window.refuse = () => {
+  const state = new URL(location.href).searchParams.get("state");
+  opener.postMessage({ type: "audio-loop-auth", state, error: "not_allowed" }, location.origin);
+  close();
+};
+if (!${manual}) window.finish();
+</script>` });
+  });
+  return opened;
+}
+async function signIn(page) {
+  await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。");
+  await expect(page.locator("#translation-retry")).toBeHidden();
+  await Promise.all([page.waitForEvent("popup"), page.locator("#translation-sign-in-button").click()]);
+}
+
 // Requests a service worker answers are not routed; this test checks the page's own cache.
 test.use({ serviceWorkers: "block" });
 
@@ -21,7 +54,10 @@ test("context translation sends adjacent sentences, separates cached contexts an
     return route.abort();
   });
   const requests = [];
+  const opened = await fakeSignIn(page);
   await page.route(`**${TEST_PATH}`, route => {
+    // Only with the token from the sign-in window, in the Authorization header.
+    expect(route.request().headers().authorization).toBe(`Bearer ${TOKEN}`);
     requests.push(route.request().postDataJSON());
     return route.fulfill({ json: { provider: "deepl-context-v1", translation: "今、どう受け止めていますか？" } });
   });
@@ -33,7 +69,11 @@ test("context translation sends adjacent sentences, separates cached contexts an
   await page.locator('#transcript-editor button[type="submit"]').click();
   await page.locator(".sentence").nth(1).click();
   await page.locator("#transcript-translate").click();
+  // Not signed in yet: nothing is sent until the user signs in, then it translates.
+  await signIn(page);
   await expect(page.locator("#translation-result")).toContainText("受け止め");
+  await expect(page.locator("#translation-sign-in")).toBeHidden();
+  expect(opened).toHaveLength(1);
   expect(requests).toEqual([{ source: "How does that sit with you?", language: "en", domain: "coaching", before: "A new possibility.", after: "Tell me more." }]);
   await expect(page.locator("#translation-dialog")).toContainText("Cloudflare");
   await expect(page.locator("#translation-provider-note")).toContainText("DeepL");
@@ -54,4 +94,121 @@ test("context translation sends adjacent sentences, separates cached contexts an
   await expect(page.locator("#translation-status")).toContainText("オンライン");
   expect(requests).toHaveLength(2);
   expect(production).toEqual([]);
+});
+
+test("a sign-in the Worker no longer accepts asks to sign in again; a blocked user is told so", async ({ page }) => {
+  const TEST_PATH = "/__test-context-translation";
+  await page.route("**/translation-config.js", route => route.fulfill({
+    contentType: "text/javascript",
+    body: `export const CONTEXT_TRANSLATION_URL = new URL(${JSON.stringify(TEST_PATH)}, location.href).href;`,
+  }));
+  const opened = await fakeSignIn(page, { manual: true });
+  const answers = [];
+  let next = { status: 401, json: { error: "unauthenticated" } };
+  await page.route(`**${TEST_PATH}`, route => {
+    answers.push(next.status);
+    return route.fulfill({ status: next.status, json: next.json });
+  });
+  await page.goto("/");
+  await page.locator("#file-input").setInputFiles({ name: "context.wav", mimeType: "audio/wav", buffer: makeWav(4) });
+  await expect(page.locator("#play")).toBeEnabled();
+  await page.locator("#transcript-paste").click();
+  await page.locator("#transcript-input").fill("A new possibility. How does that sit with you?");
+  await page.locator('#transcript-editor button[type="submit"]').click();
+  await page.locator("#transcript-translate").click();
+  await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。");
+  expect(answers).toEqual([]);
+  const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator("#translation-sign-in-button").click()]);
+  await expect(page.locator("#translation-status")).toHaveText("小窓でログインしてください…");
+  // On a phone the sign-in window is another tab and this page is hidden meanwhile: the
+  // dialog stays open, so the translation can continue when the user comes back.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    delete document.hidden;
+  });
+  await expect(page.locator("#translation-dialog")).toBeVisible();
+  await popup.evaluate(() => window.finish());
+  // The Worker answers 401 (say, the session ended): sign in again, no retry button.
+  await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。");
+  await expect(page.locator("#translation-sign-in")).toBeVisible();
+  expect(answers).toEqual([401]);
+  // A blocked user: told plainly, with the retry button (not another sign-in).
+  next = { status: 403, json: { error: "not_allowed" } };
+  const [again] = await Promise.all([page.waitForEvent("popup"), page.locator("#translation-sign-in-button").click()]);
+  await again.evaluate(() => window.finish());
+  await expect(page.locator("#translation-status")).toHaveText("このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。");
+  await expect(page.locator("#translation-sign-in")).toBeHidden();
+  await expect(page.locator("#translation-retry")).toBeVisible();
+  expect(answers).toEqual([401, 403]);
+  expect(opened).toHaveLength(2);
+  // Closed while hidden when no sign-in is waiting, as before.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    delete document.hidden;
+  });
+  await expect(page.locator("#translation-dialog")).toBeHidden();
+});
+
+test("a sign-in left halfway never translates another sentence and never blocks the button", async ({ page }) => {
+  const TEST_PATH = "/__test-context-translation";
+  await page.route("**/translation-config.js", route => route.fulfill({
+    contentType: "text/javascript",
+    body: `export const CONTEXT_TRANSLATION_URL = new URL(${JSON.stringify(TEST_PATH)}, location.href).href;`,
+  }));
+  const opened = await fakeSignIn(page, { manual: true });
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    sent.push(route.request().postDataJSON().source);
+    return route.fulfill({ json: { provider: "deepl-context-v1", translation: "訳" } });
+  });
+  await page.goto("/");
+  await page.locator("#file-input").setInputFiles({ name: "context.wav", mimeType: "audio/wav", buffer: makeWav(4) });
+  await expect(page.locator("#play")).toBeEnabled();
+  await page.locator("#transcript-paste").click();
+  await page.locator("#transcript-input").fill("A new possibility. How does that sit with you?");
+  await page.locator('#transcript-editor button[type="submit"]').click();
+  const openSentence = async (index) => {
+    await page.locator(".sentence").nth(index).click();
+    await page.locator("#transcript-translate").click();
+    await expect(page.locator("#translation-original")).toHaveText(index ? "How does that sit with you?" : "A new possibility.");
+    await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。");
+  };
+  const startSignIn = async () => {
+    await expect(page.locator("#translation-sign-in-button")).toBeEnabled();
+    const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator("#translation-sign-in-button").click()]);
+    await expect(page.locator("#translation-status")).toHaveText("小窓でログインしてください…");
+    return popup;
+  };
+
+  // A sign-in started for the first sentence, then the dialog closed and another opened:
+  // when the first sign-in finishes late, nothing is sent and the user is not signed in.
+  await openSentence(0);
+  const late = await startSignIn();
+  await page.locator("#translation-close").click();
+  await openSentence(1);
+  await late.evaluate(() => window.finish());
+  await late.waitForEvent("close");
+  await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。");
+  expect(sent).toEqual([]);
+
+  // A user on the Worker's blocked list is told so, from the sign-in window itself.
+  const refused = await startSignIn();
+  await refused.evaluate(() => window.refuse());
+  await expect(page.locator("#translation-status")).toHaveText("このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。");
+  await expect(page.locator("#translation-sign-in")).toBeHidden();
+  expect(sent).toEqual([]);
+
+  // The sign-in window closed halfway: the button still works, and the sign-in that
+  // finishes translates the sentence on screen, once.
+  await page.locator("#translation-close").click();
+  await openSentence(1);
+  const abandoned = await startSignIn();
+  await abandoned.close();
+  const done = await startSignIn();
+  await done.evaluate(() => window.finish());
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  expect(sent).toEqual(["How does that sit with you?"]);
+  expect(opened).toHaveLength(4);
 });

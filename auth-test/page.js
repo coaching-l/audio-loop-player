@@ -1,8 +1,8 @@
 // Test page for the sign-in check (verification only, not the app). It sits on the app's
 // own site, so the sign-in window and the API call are tried exactly as the app will make
 // them: from https://tools.coaching-l.net to the verification Worker, another site.
-// The token stays in memory only (client.js); this page stores nothing.
-import { createAuthClient } from "../workers/auth-poc/client.js";
+// The token stays in memory only (auth-client.js); this page stores nothing.
+import { createAuthClient } from "../auth-client.js";
 
 // The verification Worker. Its APP_ORIGIN must be https://tools.coaching-l.net.
 // (Also in index.html's Content-Security-Policy; a test checks the two match.)

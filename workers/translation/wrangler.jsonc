@@ -2,7 +2,9 @@
   "name": "coaching-l-translation",
   "main": "worker.js",
   "compatibility_date": "2026-11-11",
-  "vars": { "ALLOWED_ORIGIN": "https://tools.coaching-l.net", "ENABLED": "false" },
+  // TEAM_DOMAIN and ACCESS_AUD (the Access application for /auth/*) must be set, or nothing
+  // is translated. BLOCKED_EMAILS (comma-separated) stops listed users at once.
+  "vars": { "ALLOWED_ORIGIN": "https://tools.coaching-l.net", "ENABLED": "false", "TEAM_DOMAIN": "", "ACCESS_AUD": "", "BLOCKED_EMAILS": "" },
   "ratelimits": [{ "name": "TRANSLATION_RATE", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }],
   "observability": { "enabled": false }
 }
