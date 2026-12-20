@@ -1,13 +1,13 @@
 // Bump this version whenever a shell file changes. Each release is installed atomically.
-const VERSION = "v73";
+const VERSION = "v74";
 const BASE = new URL("./", self.location.href);
 const PREFIX = "coaching-l-audio-offline:" + BASE.pathname + ":";
 const CACHE = PREFIX + VERSION;
 const FILES = [
   "./",
   "./index.html",
-  "./style.css?v=75",
-  "./app.js?v=75",
+  "./style.css?v=76",
+  "./app.js?v=76",
   "./player.js",
   "./audio-library.js",
   "./audio-import.js",

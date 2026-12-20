@@ -181,7 +181,9 @@ export function setupTranslation({ context, save }) {
     // sign-in window closed halfway never leaves the button stuck.
     const attempt = { promise: auth.signIn(), target: active };
     signingIn = attempt;
-    status.textContent = "小窓でログインしてください…";
+    // On a computer the window can end up behind the browser (after fetching the PIN from
+    // the mail app); tapping again brings the same window back with a fresh sign-in.
+    status.textContent = "小窓でログインしてください…（小窓が見えなくなったら、もう一度「ログイン」を押してください）";
     attempt.promise.then(() => {
       if (signingIn !== attempt) return;
       signingIn = null;

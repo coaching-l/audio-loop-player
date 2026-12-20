@@ -50,6 +50,10 @@
 
 検証：`npx playwright test tests/translation-worker.spec.js tests/context-translation.spec.js tests/translation.spec.js tests/release.spec.js --project=chromium`（Workerのテストは以前の `tests/context-translation.node.mjs` から移し、CIで動くようにした）。実APIで精度を評価した結果と、モックによる実装テストは区別する。
 
+## ログインの配置（2026-12-20）
+
+今回の更新の手順で、管理者が本番に配置した。Accessのアプリ `audio-loop-translation`（`/auth/*` だけ、ワンタイムPIN、セッション1週間）。iPhoneとパソコンでログインと翻訳を確認。詳しくは VALIDATION.md の「翻訳にログインを組み込む」。
+
 ## 検証・配置状況（2026-11-11）
 
 Workerは `https://coaching-l-translation.hitch1126.workers.dev/translate` で有効。キーを保持したまま更新し、公開URLから英語・中国語の実翻訳を確認した。証拠は `validation/deepl-worker-2026-11-11.json`。残量消費を抑えるため、公開Workerの実翻訳確認は各言語1例とした。
