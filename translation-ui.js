@@ -1,6 +1,6 @@
 import { CONTEXT_TRANSLATION_URL, CONTEXT_TRANSLATION_ENGINE } from "./translation-config.js";
 import {
-  ENGINES, CONTEXT_PROVIDERS, SIGN_IN_REQUIRED, RESULT_UNKNOWN, RESULT_UNKNOWN_MESSAGE,
+  ENGINES, CONTEXT_PROVIDERS, SIGN_IN_REQUIRED, RESULT_UNKNOWN, RESULT_UNKNOWN_MESSAGE, NO_TRANSLATION, NO_TRANSLATION_MESSAGE,
   providerName, sentenceContext, contextKey, translateContext,
 } from "./context-translation.js";
 import { createAuthClient } from "./auth-client.js";
@@ -39,7 +39,10 @@ export function setupTranslation({ context, save }) {
   // including one still on its way when the dialog closed. Opening the same one again does
   // not send it again by itself: the user is told, and decides with "もう一度翻訳する".
   // Kept in memory only.
-  const unknown = new Set();
+  // Translations that may have been counted (and charged) without a translation shown: the
+  // message to show again. Never sent again unless the user presses retry (PR #40 review).
+  const held = new Map();
+  const heldMessage = (message) => message === RESULT_UNKNOWN ? RESULT_UNKNOWN_MESSAGE : message === NO_TRANSLATION ? NO_TRANSLATION_MESSAGE : "";
   // Approvals are kept per signed-in user on this device, so another person using the same
   // browser is asked again. Only a one-way hash of the user is stored, with the service name.
   const APPROVALS = "audio-loop-translation-approvals";
@@ -132,14 +135,14 @@ export function setupTranslation({ context, save }) {
     const pendingKey = CONTEXT_TRANSLATION_URL
       ? JSON.stringify([auth.identity(), engine, contextKey(target.source, sourceLanguage, translationContext, ENGINES[engine]?.provider)])
       : "";
-    if (pendingKey && unknown.has(pendingKey) && !confirmed) {
-      status.textContent = RESULT_UNKNOWN_MESSAGE;
+    if (pendingKey && held.has(pendingKey) && !confirmed) {
+      status.textContent = held.get(pendingKey);
       retry.hidden = false;
       return;
     }
-    // Already unknown before this try: a try that fails without a definite answer (offline,
-    // busy, signed out) leaves it unknown.
-    const wasUnknown = Boolean(pendingKey) && unknown.has(pendingKey);
+    // Held before this try: a try that fails without a definite answer (offline, busy,
+    // signed out) leaves it held, with the same message.
+    const wasHeld = pendingKey ? held.get(pendingKey) : undefined;
     const controller = new AbortController();
     request = controller;
     // Nothing is sent to a service the signed-in user has not approved on this device.
@@ -161,7 +164,7 @@ export function setupTranslation({ context, save }) {
       if (CONTEXT_TRANSLATION_URL) {
         // From here it may reach the service. Until a definite answer, it counts as unknown,
         // also if the dialog is closed while waiting.
-        unknown.add(pendingKey);
+        held.set(pendingKey, RESULT_UNKNOWN_MESSAGE);
         const result = await translateContext(auth, translatePath, target.source, sourceLanguage, translationContext, controller.signal, { engine });
         text = result.translation;
         provider = result.provider;
@@ -169,7 +172,7 @@ export function setupTranslation({ context, save }) {
         text = await translateJapanese(target.source, sourceLanguage, controller.signal);
       }
       if (controller.signal.aborted || request !== controller || active !== target) return;
-      unknown.delete(pendingKey);
+      held.delete(pendingKey);
       const current = context();
       if (!current || current.key !== target.key || current.transcript.text !== target.script) return;
       output.textContent = text;
@@ -183,16 +186,19 @@ export function setupTranslation({ context, save }) {
       status.textContent = persisted ? `この端末に日本語訳を保存しました。${by}` : `日本語訳を表示しましたが、端末に保存できませんでした。${by}`;
     } catch (error) {
       if (controller.signal.aborted || request !== controller || active !== target) return;
-      // A definite answer, or not sent at all: nothing unknown left from this try. One that
-      // was unknown before stays so until a translation arrives.
-      if (error.message !== RESULT_UNKNOWN && !wasUnknown) unknown.delete(pendingKey);
+      // Counted without a translation, or perhaps so: held. A definite answer, or not sent at
+      // all: nothing new held from this try; one held before stays so until a translation arrives.
+      const message = heldMessage(error.message);
+      if (pendingKey && message) held.set(pendingKey, message);
+      else if (pendingKey && wasHeld) held.set(pendingKey, wasHeld);
+      else if (pendingKey) held.delete(pendingKey);
       if (error.message === SIGN_IN_REQUIRED) {
         status.textContent = "翻訳を使うにはログインが必要です。";
         signInBox.hidden = false;
         return;
       }
       // No automatic resend: the user decides, knowing it may count again.
-      status.textContent = error.message === RESULT_UNKNOWN ? RESULT_UNKNOWN_MESSAGE : error.message;
+      status.textContent = message || error.message;
       retry.hidden = false;
     } finally {
       if (request === controller) request = null;

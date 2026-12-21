@@ -515,3 +515,64 @@ test("a gateway timeout or an unreadable answer counts as unknown; a failed retr
   await walk();
   expect(sent).toHaveLength(3);
 });
+
+test("a service that answered without a translation is not sent again by reopening it; codes count only with their own status", async ({ page, context }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const UNKNOWN = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
+  const NO_TRANSLATION = "翻訳サービスは応答しましたが、日本語訳を取得できませんでした（1回として数えられています）。もう一度翻訳すると、もう1回数えられ、費用がかかる場合があります。";
+  // Codex's PR #40 review (M1, L1): counted (and charged) without a translation, and a
+  // gateway's 504 carrying a code the Worker sends only with another status.
+  const answers = [
+    { status: 502, json: { error: "upstream_answer" } },
+    { status: 504, json: { error: "unavailable" } },
+    { status: 504, json: { error: "busy" } },
+  ];
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    const { language, domain } = route.request().postDataJSON();
+    sent.push(`${language}/${domain}`);
+    return route.fulfill(answers[sent.length - 1] ?? { status: 200, json: { provider: "deepl-context-v1", translation: "訳" } });
+  });
+  const status = page.locator("#translation-status");
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  await expect(status).toHaveText(NO_TRANSLATION);
+  await expect(page.locator("#translation-retry")).toBeVisible();
+  await page.locator("#translation-domain").selectOption("general");
+  await expect.poll(() => sent.length).toBe(2);
+  await expect(status).toHaveText(UNKNOWN);
+  await page.locator("#translation-language").selectOption("zh-CN");
+  await expect.poll(() => sent.length).toBe(3);
+  await expect(status).toHaveText(UNKNOWN);
+  // Closed and opened again: each is told again, nothing is sent.
+  const reopen = async () => {
+    await page.locator("#translation-close").click();
+    await page.locator(".sentence").nth(1).click();
+    await page.locator("#transcript-translate").click();
+    for (const [language, domain, text] of [["en", "coaching", NO_TRANSLATION], ["en", "general", UNKNOWN], ["zh-CN", "general", UNKNOWN]]) {
+      await page.locator("#translation-language").selectOption(language);
+      await page.locator("#translation-domain").selectOption(domain);
+      await expect(status).toHaveText(text);
+    }
+    await page.waitForTimeout(200);
+  };
+  await reopen();
+  expect(sent).toHaveLength(3);
+  // A retry that cannot be sent (offline) keeps the earlier message.
+  await page.locator("#translation-language").selectOption("en");
+  await page.locator("#translation-domain").selectOption("coaching");
+  await expect(status).toHaveText(NO_TRANSLATION);
+  await context.setOffline(true);
+  await page.locator("#translation-retry").click();
+  await expect(status).toContainText("オンライン");
+  await context.setOffline(false);
+  await reopen();
+  expect(sent).toHaveLength(3);
+  // Only the user's retry sends it again, and a translation then clears it.
+  await page.locator("#translation-language").selectOption("en");
+  await page.locator("#translation-domain").selectOption("coaching");
+  await page.locator("#translation-retry").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  expect(sent).toHaveLength(4);
+});

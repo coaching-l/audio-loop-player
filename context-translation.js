@@ -20,6 +20,9 @@ export const SIGN_IN_REQUIRED = "sign_in_required";
 // Thrown when the request may have been carried out (and counted) but no answer came back.
 export const RESULT_UNKNOWN = "result_unknown";
 export const RESULT_UNKNOWN_MESSAGE = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
+// Thrown when the service answered without a translation: counted (and charged, if paid).
+export const NO_TRANSLATION = "no_translation";
+export const NO_TRANSLATION_MESSAGE = "翻訳サービスは応答しましたが、日本語訳を取得できませんでした（1回として数えられています）。もう一度翻訳すると、もう1回数えられ、費用がかかる場合があります。";
 
 // A new ID for each translation the user starts (UUID v7: the time comes first). The Worker
 // takes each ID once, so the same request is never carried out twice.
@@ -48,25 +51,29 @@ export async function translateContext(auth, path, source, language, context, si
     if (response.status === 401) throw new Error(SIGN_IN_REQUIRED);
     const body = response.ok ? null : await response.json().catch(() => ({}));
     const code = body?.error;
-    if (response.status === 403 && code === "not_allowed")
+    // A code is trusted only with the status the Worker sends it with: the same code under
+    // another status (say, a gateway's 504) may hide a request carried out (Codex's PR #40 review).
+    const answer = `${response.status} ${code}`;
+    if (answer === "403 not_allowed")
       throw new Error("このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。");
-    if (response.status === 409 && code === "engine_changed")
+    if (answer === "409 engine_changed")
       throw new Error("翻訳サービスが変更されました。「新しいバージョンに更新する」が表示されたら、更新してください。");
-    if (code === "daily_limit")
+    if (answer === "429 daily_limit")
       throw new Error(`今日の翻訳の上限（${Number.isSafeInteger(body.limit) ? body.limit : 50}回）に達しました。明日またお使いください。`);
-    if (code === "budget") throw new Error("今月の翻訳の上限に達しました。来月またお使いください。");
-    if (code === "busy") throw new Error("混み合っています。もう一度お試しください。");
-    if (code === "paused") throw new Error("翻訳を一時停止しています。しばらくしてからお試しください。");
-    if (code === "result_unknown" || code === "duplicate") throw new Error(RESULT_UNKNOWN);
-    if (response.status === 429 || response.status === 456)
-      throw new Error("翻訳の利用上限に達しました。保存済みの訳は引き続き確認できます。");
-    // The service answered, without a translation (already counted; a new try counts again).
-    if (code === "upstream_answer") throw new Error("日本語訳を取得できませんでした。");
+    if (answer === "429 budget") throw new Error("今月の翻訳の上限に達しました。来月またお使いください。");
+    if (answer === "429 busy") throw new Error("混み合っています。もう一度お試しください。");
+    if (answer === "503 paused") throw new Error("翻訳を一時停止しています。しばらくしてからお試しください。");
+    // The service answered, without a translation: already counted (and charged, for a paid
+    // service). Not sent again unless the user asks.
+    if (answer === "502 upstream_answer") throw new Error(NO_TRANSLATION);
     // Refused for sure: by the Worker before sending, or by the free service (DeepL).
-    if (code === "upstream_rejected" || code === "unavailable" || code === "request_id" || [400, 403, 404, 413, 415].includes(response.status))
+    if (["502 upstream_rejected", "503 unavailable", "400 request_id"].includes(answer) ||
+      (code === undefined && [400, 403, 404, 413, 415].includes(response.status)))
       throw new Error("翻訳サービスに接続できません。時間をおいてからお試しください。");
-    // Anything else (a gateway timeout, an error page, an answer that cannot be read) may
-    // have been carried out and counted: result unknown (Codex's PR #40 review).
+    if (code === undefined && (response.status === 429 || response.status === 456))
+      throw new Error("翻訳の利用上限に達しました。保存済みの訳は引き続き確認できます。");
+    // Anything else (result_unknown, duplicate, a gateway timeout, an error page, an answer
+    // that cannot be read) may have been carried out and counted: result unknown.
     if (!response.ok) throw new Error(RESULT_UNKNOWN);
     const result = await response.json().catch(() => null);
     if (result?.provider !== ENGINES[engine]?.provider || typeof result.translation !== "string" || !result.translation.trim() || result.translation.length > 10000)
