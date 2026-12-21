@@ -50,7 +50,8 @@ export async function translateContext(auth, path, source, language, context, si
     const response = await auth.call(path, { source, language, ...context, engine, requestId }, { signal: controller.signal });
     if (response.status === 401) throw new Error(SIGN_IN_REQUIRED);
     const body = response.ok ? null : await response.json().catch(() => ({}));
-    const code = body?.error;
+    // A code that is not a string (a list, an object) is no code the Worker sends: unknown.
+    const code = typeof body?.error === "string" ? body.error : body?.error === undefined ? undefined : null;
     // A code is trusted only with the status the Worker sends it with: the same code under
     // another status (say, a gateway's 504) may hide a request carried out (Codex's PR #40 review).
     const answer = `${response.status} ${code}`;

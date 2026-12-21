@@ -267,7 +267,10 @@ export default {
     } });
     if (request.method !== "POST") return reply(405);
     const config = accessSettings(env);
-    if (!env.TRANSLATION_RATE || env.ENABLED !== "true" || !config) return reply(503);
+    // Refused before sending, with a code: the app tells "paused" or "cannot connect", never
+    // "result unknown" (Codex's PR #40 review).
+    if (env.ENABLED !== "true") return reply(503, { error: "paused" });
+    if (!env.TRANSLATION_RATE || !config) return reply(503, { error: "unavailable" });
     // Who is asking, before anything else: no token, no translation.
     const auth = request.headers.get("Authorization") || "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";

@@ -166,7 +166,12 @@ test("missing sign-in settings or unreachable keys refuse; nothing is translated
     { TEAM_DOMAIN: "https://evil.example.com" }, { TEAM_DOMAIN: `${TEAM}/` }, { ENABLED: "false" }, { DEEPL_API_KEY: "" },
     { LEDGER: undefined }, { TRANSLATION_ENGINE: "" }, { TRANSLATION_ENGINE: "constructor" }, { TRANSLATION_ENGINE: "other" },
     { DAILY_LIMIT_PER_USER: "" }, { DAILY_LIMIT_PER_USER: "0" }, { MONTHLY_BUDGET_MICRO_USD: "x" }])
-    expect((await worker.fetch(translate(token), env(extra))).status, JSON.stringify(extra)).toBe(503);
+  {
+    const refused = await worker.fetch(translate(token), env(extra));
+    // Always with a code: the app must not take a refusal for "result unknown".
+    expect([refused.status, await refused.json()], JSON.stringify(extra))
+      .toEqual([503, { error: extra.ENABLED === "false" ? "paused" : "unavailable" }]);
+  }
   // The key of the chosen service is checked after sign-in, so the keys may be cached now.
   resetKeyCacheForTests();
   calls.keys = 0;

@@ -576,3 +576,32 @@ test("a service that answered without a translation is not sent again by reopeni
   await expect(page.locator("#translation-result")).toHaveText("訳");
   expect(sent).toHaveLength(4);
 });
+
+test("a code of the wrong type counts as unknown; a stopped Worker says it is paused", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const UNKNOWN = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
+  // Codex's PR #40 review (L2, L3).
+  const answers = [
+    { status: 503, json: { error: ["unavailable"] } },
+    { status: 503, json: { error: "paused" } },
+  ];
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    sent.push(route.request().postDataJSON().domain);
+    return route.fulfill(answers[sent.length - 1]);
+  });
+  const status = page.locator("#translation-status");
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  await expect(status).toHaveText(UNKNOWN);
+  await page.locator("#translation-close").click();
+  await page.locator(".sentence").nth(1).click();
+  await page.locator("#transcript-translate").click();
+  await expect(status).toHaveText(UNKNOWN);
+  await page.waitForTimeout(200);
+  expect(sent).toEqual(["coaching"]);
+  await page.locator("#translation-domain").selectOption("general");
+  await expect(status).toHaveText("翻訳を一時停止しています。しばらくしてからお試しください。");
+  expect(sent).toEqual(["coaching", "general"]);
+});
