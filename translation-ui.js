@@ -35,6 +35,10 @@ export function setupTranslation({ context, save }) {
   const auth = CONTEXT_TRANSLATION_URL ? createAuthClient({ apiOrigin: new URL(CONTEXT_TRANSLATION_URL).origin }) : null;
   const translatePath = CONTEXT_TRANSLATION_URL ? new URL(CONTEXT_TRANSLATION_URL).pathname : "";
   let active = null, request = null, press = null, suppress = null, signingIn = null, consentOnce = null;
+  // Translations whose result never came back (they may have been counted and paid for).
+  // Opening the same one again does not send it again by itself: the user is told, and
+  // decides with "もう一度翻訳する". Kept in memory only.
+  const unknown = new Set();
   // Approvals are kept per signed-in user on this device, so another person using the same
   // browser is asked again. Only a one-way hash of the user is stored, with the service name.
   const APPROVALS = "audio-loop-translation-approvals";
@@ -47,7 +51,11 @@ export function setupTranslation({ context, save }) {
   async function approved() {
     const user = await userHash();
     if (!user) return false;
-    if (consentOnce?.user === user && consentOnce.engine === engine) return true;
+    // Not kept on this device: good for the one translation it was given for, then used up.
+    if (consentOnce?.user === user && consentOnce.engine === engine) {
+      consentOnce = null;
+      return true;
+    }
     try {
       return JSON.parse(localStorage.getItem(APPROVALS) || "{}")?.[user] === engine;
     } catch {
@@ -62,7 +70,7 @@ export function setupTranslation({ context, save }) {
       localStorage.setItem(APPROVALS, JSON.stringify({ ...(all && typeof all === "object" ? all : {}), [user]: engine }));
       consentOnce = null;
     } catch {
-      // Not kept on this device: this translation only, then asked again next time.
+      // Not kept on this device: this translation only, then asked again.
       consentOnce = { user, engine };
     }
   }
@@ -93,7 +101,7 @@ export function setupTranslation({ context, save }) {
     const now = context();
     if (active && (!now || now.key !== active.key || now.transcript.text !== active.script)) close();
   }
-  async function translate() {
+  async function translate({ confirmed = false } = {}) {
     cancelRequest();
     const target = active;
     if (!target) return;
@@ -116,6 +124,14 @@ export function setupTranslation({ context, save }) {
       output.textContent = cached.text;
       const name = providerName(cached.provider);
       status.textContent = name ? `保存済みの日本語訳（翻訳：${name}）` : "保存済みの日本語訳";
+      return;
+    }
+    const pendingKey = CONTEXT_TRANSLATION_URL
+      ? JSON.stringify([auth.identity(), engine, contextKey(target.source, sourceLanguage, translationContext, ENGINES[engine]?.provider)])
+      : "";
+    if (pendingKey && unknown.has(pendingKey) && !confirmed) {
+      status.textContent = RESULT_UNKNOWN_MESSAGE;
+      retry.hidden = false;
       return;
     }
     const controller = new AbortController();
@@ -142,6 +158,7 @@ export function setupTranslation({ context, save }) {
         text = await translateJapanese(target.source, sourceLanguage, controller.signal);
       }
       if (controller.signal.aborted || request !== controller || active !== target) return;
+      unknown.delete(pendingKey);
       const current = context();
       if (!current || current.key !== target.key || current.transcript.text !== target.script) return;
       output.textContent = text;
@@ -161,6 +178,7 @@ export function setupTranslation({ context, save }) {
         return;
       }
       // No automatic resend: the user decides, knowing it may count again.
+      if (error.message === RESULT_UNKNOWN) unknown.add(pendingKey);
       status.textContent = error.message === RESULT_UNKNOWN ? RESULT_UNKNOWN_MESSAGE : error.message;
       retry.hidden = false;
     } finally {
@@ -231,12 +249,12 @@ export function setupTranslation({ context, save }) {
     if (now) { now.transcript.translationDomain = domain.value; save(now.key, now.transcript); }
     void translate();
   });
-  retry.addEventListener("click", () => void translate());
+  retry.addEventListener("click", () => void translate({ confirmed: true }));
   $("translation-consent-button").addEventListener("click", async () => {
     if (!active) return;
     const target = active;
     await approve();
-    if (dialog.open && active === target) void translate();
+    if (dialog.open && active === target) void translate({ confirmed: true });
   });
   const signInMessages = {
     popup_blocked: "ログイン用の小窓を開けませんでした。ポップアップを許可してから、もう一度お試しください。",

@@ -340,7 +340,7 @@ test("limits, a changed service and an unknown result are explained; nothing is 
   for (const id of ids) expect(id).toMatch(UUID_V7);
 });
 
-test("an approval the device cannot keep covers this translation only", async ({ page }) => {
+test("an approval the device cannot keep covers one translation only", async ({ page }) => {
   await testConfig(page);
   await fakeSignIn(page);
   await page.addInitScript(() => {
@@ -358,10 +358,19 @@ test("an approval the device cannot keep covers this translation only", async ({
   await openTranslation(page);
   await page.locator("#translation-consent-button").click();
   await expect(page.locator("#translation-result")).toHaveText("訳");
-  // The page is still open: the next translation in it is covered.
+  // Not kept on this device: the next translation asks again, even in the same page
+  // (Codex's PR #40 review, M3), here another sentence after closing the dialog.
+  await page.locator("#translation-close").click();
+  await page.locator(".sentence").nth(0).click();
+  await page.locator("#transcript-translate").click();
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  expect(sent).toEqual(["coaching"]);
+  await page.locator("#translation-consent-button").click();
+  await expect.poll(() => sent).toEqual(["coaching", "coaching"]);
   await page.locator("#translation-domain").selectOption("general");
-  await expect.poll(() => sent).toEqual(["coaching", "general"]);
-  // Not kept on this device: after a reload the user is asked again.
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  expect(sent).toHaveLength(2);
+  // After a reload the user is asked again too.
   await page.reload();
   await page.locator("#audio-list .audio-open").first().click();
   await page.locator(".sentence").nth(0).click();
@@ -369,4 +378,32 @@ test("an approval the device cannot keep covers this translation only", async ({
   await signIn(page);
   await expect(page.locator("#translation-status")).toHaveText(CONSENT);
   expect(sent).toHaveLength(2);
+});
+
+test("a translation whose result never came back is not sent again by reopening it", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const ids = [];
+  const answers = [{ status: 502, json: { error: "result_unknown" } }, { status: 200, json: { provider: "deepl-context-v1", translation: "訳" } }];
+  await page.route(`**${TEST_PATH}`, route => {
+    ids.push(route.request().postDataJSON().requestId);
+    return route.fulfill(answers.shift());
+  });
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  const status = page.locator("#translation-status");
+  await expect(status).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。");
+  // Closed and opened again (Codex's PR #40 review, M4): told again, nothing sent.
+  await page.locator("#translation-close").click();
+  await page.locator(".sentence").nth(1).click();
+  await page.locator("#transcript-translate").click();
+  await expect(status).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。");
+  await expect(page.locator("#translation-retry")).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(ids).toHaveLength(1);
+  // Only the user's choice sends it, with a new ID.
+  await page.locator("#translation-retry").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  expect(ids).toHaveLength(2);
+  expect(ids[1]).not.toBe(ids[0]);
 });

@@ -35,7 +35,9 @@ export const ENGINES = {
     input: null, output: null, maxOutput: 2048, margin: 256,
   },
 };
-const PAID_SLOT = 60 * 1000; // a paid request older than this no longer holds the one slot
+// A paid request still pending after this has lost its Worker (or its result could not be
+// written): new paid requests stop until the admin has checked it (ARCHITECTURE 7.3).
+const PAID_SLOT = 60 * 1000;
 const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const REQUEST_ID_SKEW = 10 * 60 * 1000;
 const UPSTREAM_TIMEOUT = 12000;
@@ -310,33 +312,42 @@ export default {
       typeof before !== "string" || [...before].length > 1500 ||
       typeof after !== "string" || [...after].length > 1500) return reply(400);
     const requestId = typeof data.requestId === "string" ? data.requestId.toLowerCase() : "";
-    const now = Date.now();
-    if (!REQUEST_ID.test(requestId) || Math.abs(now - parseInt(requestId.slice(0, 8) + requestId.slice(9, 13), 16)) >= REQUEST_ID_SKEW)
-      return reply(400, { error: "request_id" });
+    const idTime = parseInt(requestId.slice(0, 8) + requestId.slice(9, 13), 16);
+    const fresh = (now) => Math.abs(now - idTime) < REQUEST_ID_SKEW;
+    if (!REQUEST_ID.test(requestId) || !fresh(Date.now())) return reply(400, { error: "request_id" });
+    const day = Number(env.DAILY_LIMIT_PER_USER), budget = Number(env.MONTHLY_BUDGET_MICRO_USD);
     // Only to the service the user approved, and only if it is the one the admin chose.
     const engine = ENGINES[env.TRANSLATION_ENGINE];
     if (!engine || !Object.hasOwn(ENGINES, env.TRANSLATION_ENGINE)) return reply(503, { error: "unavailable" });
-    if (data.engine !== env.TRANSLATION_ENGINE) return reply(409, { error: "engine_changed" });
+    const ticket = {
+      user: `${user.iss}|${user.sub}`, id: requestId, now: Date.now(), engine: env.TRANSLATION_ENGINE, model: engine.model || "-",
+      paid: engine.paid ? 1 : 0, chars: [...source].length + [...before].length + [...after].length,
+      reserved: 0, dayLimit: Number.isSafeInteger(day) ? day : 0, budget: Number.isSafeInteger(budget) ? budget : 0,
+    };
+    if (data.engine !== env.TRANSLATION_ENGINE) {
+      // Written down when the ledger is there (not counted); nothing is sent either way.
+      if (env.LEDGER) await ensureSchema(env.LEDGER).then(() => writeRefusal(env.LEDGER, ticket, "engine_changed")).catch(() => {});
+      return reply(409, { error: "engine_changed" });
+    }
     const key = env[engine.key];
     if (!engine.model || (engine.paid && !(engine.input > 0 && engine.output > 0)) ||
       typeof key !== "string" || !/^[\x21-\x7e]+$/.test(key.trim())) return reply(503, { error: "unavailable" });
-    const day = Number(env.DAILY_LIMIT_PER_USER), budget = Number(env.MONTHLY_BUDGET_MICRO_USD);
     if (!env.LEDGER || !(Number.isSafeInteger(day) && day > 0) || !(Number.isSafeInteger(budget) && budget >= 0))
       return reply(503, { error: "unavailable" });
     const text = { source, language, before, after, domain };
     const call = engine === ENGINES.deepl ? deeplRequest(text, key.trim()) : aiRequest(env.TRANSLATION_ENGINE, engine, text, key.trim());
-    const ticket = {
-      user: `${user.iss}|${user.sub}`, id: requestId, now, engine: env.TRANSLATION_ENGINE, model: engine.model,
-      paid: engine.paid ? 1 : 0, chars: [...source].length + [...before].length + [...after].length,
-      reserved: engine.paid ? maxCost(engine, call.body) : 0, dayLimit: day, budget,
-    };
+    ticket.reserved = engine.paid ? maxCost(engine, call.body) : 0;
     let refused;
     try {
       await ensureSchema(env.LEDGER);
+      // The time is taken here, just before the reservation: the day, the month and the
+      // paid slot are judged when the request is written, not when it arrived.
+      ticket.now = Date.now();
+      if (!fresh(ticket.now)) return reply(400, { error: "request_id" });
       refused = await reserve(env.LEDGER, ticket);
     } catch {
       // The totals could not be confirmed: send nothing, and stop paid requests for the admin.
-      await stopPaid(env.LEDGER, "ledger_error", now).catch(() => {});
+      await stopPaid(env.LEDGER, "ledger_error", Date.now()).catch(() => {});
       return reply(503, { error: "unavailable" });
     }
     if (refused) return reply(refused.status, refused.body);
@@ -372,6 +383,8 @@ export default {
     if (!engine.paid) outcome.state = "settled", outcome.actual = 0;
     let answer;
     if (result.translation) answer = reply(200, { provider: engine.provider, translation: result.translation });
+    // Paid, and no cost came back: it may have been charged. The app says so (no auto resend).
+    else if (outcome.state === "unknown") answer = reply(502, { error: "result_unknown" });
     else if (result.status) answer = reply(result.status, result.body || {});
     else if (result.error === "upstream_unreadable") answer = reply(502, { error: "result_unknown" });
     else answer = reply(502, { error: result.error });
@@ -393,7 +406,9 @@ export default {
 //   user_days, user_months, months: the totals the limits use; pending and unknown requests
 //     count with their full reserved cost.
 //   flags: 'paid_stop' stops new paid requests until the admin deletes the row.
-// Triggers keep the totals in the same statement as the request row: a reservation whose
+// Triggers keep the totals in the same statement as the request row (each write is checked
+// to have changed exactly one row, and a reservation is taken only while all four triggers
+// exist): a reservation whose
 // totals cannot be written, or would pass a limit, is undone whole and nothing is sent. A
 // request settles once (pending or unknown -> settled), and a cost above the reservation sets
 // paid_stop in that same statement.
@@ -416,6 +431,7 @@ export const SCHEMA = [
     result TEXT NOT NULL,
     day_limit INTEGER NOT NULL,
     budget INTEGER NOT NULL,
+    repeats INTEGER NOT NULL DEFAULT 0, -- the same ID sent again (refused, never sent out)
     PRIMARY KEY (user_id, request_id)
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS requests_in_flight ON requests (paid, state, created_at)`,
@@ -444,10 +460,13 @@ export const SCHEMA = [
   BEGIN
     INSERT INTO user_days (user_id, day, count) VALUES (NEW.user_id, NEW.day, 1)
       ON CONFLICT (user_id, day) DO UPDATE SET count = count + 1;
+    SELECT RAISE(ABORT, 'ledger_totals') WHERE changes() <> 1;
     INSERT INTO user_months (user_id, month, count, cost) VALUES (NEW.user_id, NEW.month, 1, NEW.reserved)
       ON CONFLICT (user_id, month) DO UPDATE SET count = count + 1, cost = cost + NEW.reserved;
+    SELECT RAISE(ABORT, 'ledger_totals') WHERE changes() <> 1;
     INSERT INTO months (month, cost) VALUES (NEW.month, NEW.reserved)
       ON CONFLICT (month) DO UPDATE SET cost = cost + NEW.reserved;
+    SELECT RAISE(ABORT, 'ledger_totals') WHERE changes() <> 1;
     SELECT RAISE(ABORT, 'ledger_totals') WHERE
       COALESCE((SELECT count FROM user_days WHERE user_id = NEW.user_id AND day = NEW.day), 0) < 1 OR
       COALESCE((SELECT count FROM user_days WHERE user_id = NEW.user_id AND day = NEW.day), 0) > NEW.day_limit OR
@@ -458,7 +477,9 @@ export const SCHEMA = [
     WHEN OLD.state IN ('pending', 'unknown') AND NEW.state = 'settled'
   BEGIN
     UPDATE months SET cost = cost - OLD.reserved + NEW.actual WHERE month = NEW.month;
+    SELECT RAISE(ABORT, 'ledger_totals') WHERE changes() <> 1;
     UPDATE user_months SET cost = cost - OLD.reserved + NEW.actual WHERE user_id = NEW.user_id AND month = NEW.month;
+    SELECT RAISE(ABORT, 'ledger_totals') WHERE changes() <> 1;
     SELECT RAISE(ABORT, 'ledger_totals') WHERE NEW.actual IS NULL OR
       NOT EXISTS (SELECT 1 FROM months WHERE month = NEW.month) OR
       NOT EXISTS (SELECT 1 FROM user_months WHERE user_id = NEW.user_id AND month = NEW.month);
@@ -469,8 +490,11 @@ export const SCHEMA = [
     WHEN OLD.state = 'pending' AND NEW.state = 'cancelled'
   BEGIN
     UPDATE user_days SET count = count - 1 WHERE user_id = NEW.user_id AND day = NEW.day;
+    SELECT RAISE(ABORT, 'ledger_totals') WHERE changes() <> 1;
     UPDATE user_months SET count = count - 1, cost = cost - OLD.reserved WHERE user_id = NEW.user_id AND month = NEW.month;
+    SELECT RAISE(ABORT, 'ledger_totals') WHERE changes() <> 1;
     UPDATE months SET cost = cost - OLD.reserved WHERE month = NEW.month;
+    SELECT RAISE(ABORT, 'ledger_totals') WHERE changes() <> 1;
   END`,
   `CREATE TRIGGER IF NOT EXISTS state_paths BEFORE UPDATE OF state ON requests
     WHEN NOT (
@@ -480,6 +504,7 @@ export const SCHEMA = [
     SELECT RAISE(ABORT, 'ledger_state');
   END`,
 ];
+const TRIGGERS = "'reserve_totals', 'settle_totals', 'cancel_totals', 'state_paths'";
 let schemaReady = null;
 function ensureSchema(db) {
   schemaReady ??= db.batch(SCHEMA.map((sql) => db.prepare(sql))).catch((error) => { schemaReady = null; throw error; });
@@ -502,9 +527,10 @@ async function reserve(db, t) {
       AND COALESCE((SELECT count FROM user_days WHERE user_id = ?1 AND day = ?4), 0) < ?11
       AND (?8 = 0 OR COALESCE((SELECT cost FROM months WHERE month = ?5), 0) + ?10 <= ?12)
       AND (?8 = 0 OR NOT EXISTS (SELECT 1 FROM flags WHERE name = 'paid_stop'))
-      AND (?8 = 0 OR NOT EXISTS (SELECT 1 FROM requests WHERE paid = 1 AND state = 'pending' AND created_at > ?3 - ?13))
+      AND (?8 = 0 OR NOT EXISTS (SELECT 1 FROM requests WHERE paid = 1 AND state = 'pending'))
+      AND (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (${TRIGGERS})) = 4
     RETURNING request_id`)
-    .bind(t.user, t.id, t.now, day, month, t.engine, t.model, t.paid, t.chars, t.reserved, t.dayLimit, t.budget, PAID_SLOT)
+    .bind(t.user, t.id, t.now, day, month, t.engine, t.model, t.paid, t.chars, t.reserved, t.dayLimit, t.budget)
     .all();
   const list = rows?.results;
   if (Array.isArray(list) && list.length === 1 && list[0].request_id === t.id) {
@@ -516,21 +542,39 @@ async function reserve(db, t) {
     EXISTS (SELECT 1 FROM requests WHERE user_id = ?1 AND request_id = ?2) AS duplicate,
     COALESCE((SELECT count FROM user_days WHERE user_id = ?1 AND day = ?3), 0) AS used,
     COALESCE((SELECT cost FROM months WHERE month = ?4), 0) AS spent,
-    EXISTS (SELECT 1 FROM flags WHERE name = 'paid_stop') AS stopped`)
-    .bind(t.user, t.id, day, month).first();
+    EXISTS (SELECT 1 FROM flags WHERE name = 'paid_stop') AS stopped,
+    EXISTS (SELECT 1 FROM requests WHERE paid = 1 AND state = 'pending' AND created_at <= ?5 - ?6) AS stale,
+    (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (${TRIGGERS})) AS triggers`)
+    .bind(t.user, t.id, day, month, t.now, PAID_SLOT).first();
   if (!why) throw new Error("ledger_reason");
-  // The same request sent twice: no second record and nothing sent.
-  if (why.duplicate) return { status: 409, body: { error: "duplicate" } };
+  // A trigger missing: the totals would not be kept. Nothing is sent (the caller stops paid).
+  if (why.triggers !== 4) throw new Error("ledger_schema");
+  // The same request sent twice: counted on its first record, and nothing sent.
+  if (why.duplicate) {
+    await db.prepare("UPDATE requests SET repeats = repeats + 1 WHERE user_id = ?1 AND request_id = ?2").bind(t.user, t.id).run().catch(() => {});
+    return { status: 409, body: { error: "duplicate" } };
+  }
   let code, status = 429;
   if (why.used >= t.dayLimit) code = "daily_limit";
-  else if (t.paid && why.stopped) code = "paused", status = 503;
+  else if (t.paid && why.stale) {
+    // A paid request lost its Worker, or its result was not written: stop until checked.
+    await stopPaid(db, "lost", t.now);
+    code = "paused", status = 503;
+  } else if (t.paid && why.stopped) code = "paused", status = 503;
   else if (t.paid && why.spent + t.reserved > t.budget) code = "budget";
   else code = "busy";
+  await writeRefusal(db, t, code);
+  return { status, body: code === "daily_limit" ? { error: code, limit: t.dayLimit } : { error: code } };
+}
+
+// A refusal is written down (not counted). Its ID is used up: the app makes a new one each time.
+async function writeRefusal(db, t, code) {
+  const date = japanDate(t.now);
   await db.prepare(`INSERT OR IGNORE INTO requests
     (user_id, request_id, created_at, day, month, engine, model, paid, chars, reserved, state, result, day_limit, budget)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'refused', ?10, ?11, ?12)`)
-    .bind(t.user, t.id, t.now, day, month, t.engine, t.model, t.paid, t.chars, code, t.dayLimit, t.budget).run().catch(() => {});
-  return { status, body: code === "daily_limit" ? { error: code, limit: t.dayLimit } : { error: code } };
+    .bind(t.user, t.id, t.now, date.slice(0, 10), date.slice(0, 7), t.engine, t.model, t.paid, t.chars, code, t.dayLimit, t.budget)
+    .run().catch(() => {});
 }
 
 // Writes the outcome once. If that fails the reservation stays as it is (counted in full).
@@ -558,23 +602,24 @@ async function stopPaid(db, reason, now) {
 export async function cleanUp(db, now) {
   const day = (ago) => japanDate(now - ago * 86400 * 1000);
   const month = (() => { const d = new Date(now + 9 * 3600 * 1000); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - 13); return d.toISOString().slice(0, 7); })();
-  // A free (DeepL) request whose Worker stopped halfway has nothing to check later: closed at
-  // 0, still counted for its day. One row at a time, so a row the totals trigger refuses
-  // stays pending (and kept) without stopping the others or the rest of the clean-up.
-  const stale = await db.prepare("SELECT user_id, request_id FROM requests WHERE paid = 0 AND state = 'pending' AND created_at < ?1 LIMIT 100")
-    .bind(now - PAID_SLOT).all();
-  for (const row of stale?.results || []) {
-    await db.prepare("UPDATE requests SET state = 'settled', actual = 0, result = 'lost' WHERE user_id = ?1 AND request_id = ?2 AND state = 'pending'")
-      .bind(row.user_id, row.request_id).run().catch(() => {});
-  }
+  // One batch (one transaction, a fixed number of statements: well inside D1's per-run limit).
   await db.batch([
-    // A paid request whose Worker stopped halfway: unknown (still counted in full).
-    db.prepare("UPDATE requests SET state = 'unknown', result = 'lost' WHERE paid = 1 AND state = 'pending' AND created_at < ?1").bind(now - PAID_SLOT),
-    // Details after 30 days, except what still waits to be settled or checked.
-    db.prepare("DELETE FROM requests WHERE created_at < ?1 AND state IN ('settled', 'cancelled', 'refused')").bind(now - 30 * 86400 * 1000),
+    // A paid request whose Worker stopped halfway: paid requests stop until the admin checks.
+    db.prepare(`INSERT OR IGNORE INTO flags (name, reason, set_at) SELECT 'paid_stop', 'lost', ?1
+      WHERE EXISTS (SELECT 1 FROM requests WHERE paid = 1 AND state = 'pending' AND created_at < ?2)`).bind(now, now - PAID_SLOT),
+    // Any request whose Worker stopped halfway: unknown (still counted in full; for free
+    // DeepL that is the day's count only).
+    db.prepare("UPDATE requests SET state = 'unknown', result = 'lost' WHERE state = 'pending' AND created_at < ?1").bind(now - PAID_SLOT),
+    // Details after 30 days, except paid ones still waiting to be settled or checked (a free
+    // one has no cost to check).
+    db.prepare(`DELETE FROM requests WHERE created_at < ?1 AND
+      (state IN ('settled', 'cancelled', 'refused') OR (paid = 0 AND state = 'unknown'))`).bind(now - 30 * 86400 * 1000),
     db.prepare("DELETE FROM user_days WHERE day < ?1").bind(day(30).slice(0, 10)),
-    db.prepare("DELETE FROM user_months WHERE month < ?1").bind(month),
-    db.prepare("DELETE FROM months WHERE month < ?1").bind(month),
+    // Monthly totals after 13 months, except a month that still has a request to settle.
+    db.prepare(`DELETE FROM user_months WHERE month < ?1 AND NOT EXISTS (SELECT 1 FROM requests r
+      WHERE r.user_id = user_months.user_id AND r.month = user_months.month AND r.state IN ('pending', 'unknown'))`).bind(month),
+    db.prepare(`DELETE FROM months WHERE month < ?1 AND NOT EXISTS (SELECT 1 FROM requests r
+      WHERE r.month = months.month AND r.state IN ('pending', 'unknown'))`).bind(month),
   ]);
 }
 

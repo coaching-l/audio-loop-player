@@ -346,7 +346,8 @@ test("the old address is gone, and only the service the user approved is used", 
     body: JSON.stringify({ ...body, requestId: newId() }),
   }), env());
   expect(old.status).toBe(404);
-  // No service named, or another one than the admin chose: refused before anything is reserved.
+  // No service named, or another one than the admin chose: refused before anything is reserved
+  // (written down as a refusal, not counted, nothing sent).
   for (const engine of [undefined, "", "anthropic", "openai", "DEEPL"]) {
     const response = await worker.fetch(translate(token, { ...body, engine }), env());
     expect([response.status, await response.json()], String(engine)).toEqual([409, { error: "engine_changed" }]);
@@ -355,7 +356,9 @@ test("the old address is gone, and only the service the user approved is used", 
   expect([switched.status, await switched.json()]).toEqual([409, { error: "engine_changed" }]);
   expect(calls.deepl).toHaveLength(0);
   expect(calls.anthropic).toHaveLength(0);
-  expect(rows()).toEqual([]);
+  expect(rows().map((r) => [r.state, r.result, r.reserved])).toEqual(Array(6).fill(["refused", "engine_changed", 0]));
+  expect(ledger.rows("SELECT * FROM user_days")).toEqual([]);
+  ledger.sqlite.exec("DELETE FROM requests");
   // OpenAI is not set up yet: refused even when chosen and approved.
   const openai = await worker.fetch(translate(token, { ...body, engine: "openai" }), env({ TRANSLATION_ENGINE: "openai", OPENAI_API_KEY: "k" }));
   expect(openai.status).toBe(503);
@@ -490,7 +493,7 @@ test("the monthly budget is checked with the largest possible cost before sendin
   expect(calls.anthropic).toHaveLength(1);
 });
 
-test("one paid request at a time; the slot frees when settled, timed out, or after 60 seconds", async () => {
+test("one paid request at a time; one left pending past 60 seconds stops paid requests until checked", async () => {
   await withClock(Date.now(), async (clock) => {
     const token = await sign(claims({ exp: clock.ms / 1000 + 7200 }), accessKey);
     let release;
@@ -504,14 +507,21 @@ test("one paid request at a time; the slot frees when settled, timed out, or aft
     expect((await first).status).toBe(200);
     anthropicAnswer = null;
     expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(200);
-    // A request left pending (its Worker stopped) holds the slot for 60 seconds only, and keeps counting.
+    // A request left pending (its Worker stopped, or its result could not be written) holds
+    // the slot; after 60 seconds it means trouble, so paid requests stop until the admin checks.
     ledger.sqlite.prepare(`INSERT INTO requests (user_id, request_id, created_at, day, month, engine, model, paid, chars, reserved, state, result, day_limit, budget)
       VALUES (?, ?, ?, ?, ?, 'anthropic', 'claude-haiku-5-5', 1, 10, 3000, 'pending', 'reserved', 50, 1500000)`)
       .run(userId, newId(clock.ms), clock.ms, new Date(clock.ms + 9 * 3600e3).toISOString().slice(0, 10), new Date(clock.ms + 9 * 3600e3).toISOString().slice(0, 7));
-    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(429);
+    const waiting = await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude());
+    expect([waiting.status, await waiting.json()]).toEqual([429, { error: "busy" }]);
+    expect(stopped()).toBe(false);
     clock.ms += 60 * 1000 + 1;
-    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(200);
-    expect(calls.anthropic).toHaveLength(3);
+    const lost = await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude());
+    expect([lost.status, await lost.json()]).toEqual([503, { error: "paused" }]);
+    expect(stopped()).toBe(true);
+    clock.ms += 3600 * 1000;
+    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(503);
+    expect(calls.anthropic).toHaveLength(2);
   });
 });
 
@@ -537,7 +547,8 @@ test("no answer, a cut connection or an unreadable one: counted in full, never s
   const cases = [
     [() => Promise.reject(new TypeError("network")), { error: "result_unknown" }, "connection"],
     [() => new Response("{ broken", { status: 200, headers: { "Content-Type": "application/json" } }), { error: "result_unknown" }, "upstream_unreadable"],
-    [() => new Response("private details test-claude-secret", { status: 529 }), { error: "upstream_rejected" }, "upstream_rejected"],
+    // Rejected with no cost reported: may still be charged, so the app is told "result unknown".
+    [() => new Response("private details test-claude-secret", { status: 529 }), { error: "result_unknown" }, "upstream_rejected"],
   ];
   for (const [answer, reply, result] of cases) {
     anthropicAnswer = answer;
@@ -617,31 +628,119 @@ test("a request settles once; states move only forward", async () => {
 
 test("the daily clean-up keeps 30 days of details, 13 months of totals, and anything unsettled", async () => {
   const now = Date.parse("2027-03-15T03:00:00Z");
-  const insert = (id, ago, state, { paid = 0, month = "m" } = {}) => ledger.sqlite.prepare(`INSERT INTO requests (user_id, request_id, created_at, day, month, engine, model, paid, chars, reserved, state, result, day_limit, budget)
-    VALUES ('u', ?, ?, 'd', ?, 'deepl', 'deepl-context', ?, 1, ?, ?, 'x', 50, 1500000)`).run(id, now - ago, month, paid, paid ? 900 : 0, state);
+  const insert = (id, ago, state, { paid = 0, month = "2027-03" } = {}) => ledger.sqlite.prepare(`INSERT INTO requests (user_id, request_id, created_at, day, month, engine, model, paid, chars, reserved, state, result, day_limit, budget)
+    VALUES ('u', ?, ?, '2027-03-15', ?, 'deepl', 'deepl-context', ?, 1, ?, ?, 'x', 1000, 1500000)`).run(id, now - ago, month, paid, paid ? 900 : 0, state);
   const days = (n) => n * 86400 * 1000;
   insert("old-settled", days(31), "settled");
   insert("old-refused", days(31), "refused");
-  insert("old-unknown", days(31), "unknown");
+  insert("old-free-unknown", days(31), "unknown");
+  insert("old-paid-unknown", days(400), "unknown", { paid: 1, month: "2026-01" });
   insert("recent", days(29), "settled");
-  // Stopped halfway: paid stays counted in full as unknown; free is closed at 0. A free row
-  // the totals trigger refuses (no totals for its month) stays pending and does not stop the rest.
-  insert("stuck-paid", 61 * 1000, "pending", { paid: 1, month: "2027-03" });
-  insert("stuck-free", 61 * 1000, "pending", { month: "2027-03" });
-  insert("stuck-odd", 61 * 1000, "pending");
+  // Stopped halfway: unknown, still counted. A paid one also stops paid requests until checked.
+  insert("stuck-paid", 61 * 1000, "pending", { paid: 1 });
+  insert("stuck-free", 61 * 1000, "pending");
   ledger.sqlite.exec(`DELETE FROM user_days; DELETE FROM user_months; DELETE FROM months;
     INSERT INTO user_days VALUES ('u', '2027-02-12', 1), ('u', '2027-02-13', 1);
-    INSERT INTO user_months VALUES ('u', '2026-01', 1, 0), ('u', '2026-02', 1, 0), ('u', '2027-03', 2, 900);
-    INSERT INTO months VALUES ('2026-01', 0), ('2026-02', 0), ('2027-03', 900);`);
-  await worker.scheduled({}, { LEDGER: ledger });
-  await withClock(now, () => worker.scheduled({}, { LEDGER: ledger }));
+    INSERT INTO user_months VALUES ('u', '2025-12', 1, 0), ('u', '2026-01', 1, 900), ('u', '2026-02', 1, 0), ('u', '2027-03', 2, 900);
+    INSERT INTO months VALUES ('2025-12', 0), ('2026-01', 900), ('2026-02', 0), ('2027-03', 900);`);
+  // Many free requests stopped halfway: still a fixed number of statements (D1 allows 50 per run on Workers Free).
+  for (let i = 0; i < 120; i++) insert(`many-${String(i).padStart(3, "0")}`, 61 * 1000, "pending");
+  let statements = 0;
+  const counted = { ...ledger, prepare: (sql) => (statements++, ledger.prepare(sql)), batch: (list) => ledger.batch(list) };
+  await withClock(now, () => worker.scheduled({}, { LEDGER: counted }));
+  expect(statements).toBeLessThan(25);
+  expect(ledger.rows("SELECT count(*) AS n FROM requests WHERE request_id LIKE 'many-%' AND state = 'unknown'")).toEqual([{ n: 120 }]);
+  ledger.sqlite.exec("DELETE FROM requests WHERE request_id LIKE 'many-%'");
   expect(ledger.rows("SELECT request_id, state FROM requests ORDER BY request_id")).toEqual([
-    { request_id: "old-unknown", state: "unknown" }, { request_id: "recent", state: "settled" },
-    { request_id: "stuck-free", state: "settled" }, { request_id: "stuck-odd", state: "pending" }, { request_id: "stuck-paid", state: "unknown" }]);
-  expect(ledger.rows("SELECT cost FROM months WHERE month = '2027-03'")).toEqual([{ cost: 900 }]);
-  expect(ledger.rows("SELECT day FROM user_days").map((r) => r.day)).toEqual(["2027-02-13"]);
-  expect(ledger.rows("SELECT month FROM months").map((r) => r.month)).toEqual(["2026-02", "2027-03"]);
-  expect(ledger.rows("SELECT month FROM user_months").map((r) => r.month)).toEqual(["2026-02", "2027-03"]);
+    { request_id: "old-paid-unknown", state: "unknown" }, { request_id: "recent", state: "settled" },
+    { request_id: "stuck-free", state: "unknown" }, { request_id: "stuck-paid", state: "unknown" }]);
+  expect(stopped()).toBe(true);
+  expect(ledger.rows("SELECT day FROM user_days ORDER BY day").map((r) => r.day)).toEqual(["2027-02-13", "2027-03-15"]);
+  // 2026-01 is older than 13 months but still has a paid request to settle: its totals stay,
+  // so the admin can still settle it.
+  expect(ledger.rows("SELECT month FROM months ORDER BY month").map((r) => r.month)).toEqual(["2026-01", "2026-02", "2027-03"]);
+  expect(ledger.rows("SELECT month FROM user_months ORDER BY month").map((r) => r.month)).toEqual(["2026-01", "2026-02", "2027-03"]);
+  ledger.sqlite.prepare("UPDATE requests SET state = 'settled', actual = 500 WHERE request_id = 'old-paid-unknown'").run();
+  expect(ledger.rows("SELECT cost FROM months WHERE month = '2026-01'")).toEqual([{ cost: 500 }]);
+});
+
+test("totals that are silently not updated, or a missing trigger: nothing is sent and paid requests stop", async () => {
+  const token = await sign(claims(), accessKey);
+  const tight = claude({ DAILY_LIMIT_PER_USER: "2", MONTHLY_BUDGET_MICRO_USD: "2300" });
+  expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), tight)).status).toBe(200);
+  // A fault that makes the totals' UPDATE change no row, without an error (Codex's PR #40 review, H1).
+  for (const table of ["user_days", "user_months", "months"]) {
+    ledger.sqlite.exec(`CREATE TRIGGER fault_${table} BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
+    const response = await worker.fetch(translate(token, { ...body, engine: "anthropic" }), tight);
+    expect([response.status, await response.json()], table).toEqual([503, { error: "unavailable" }]);
+    expect(stopped(), table).toBe(true);
+    // Each fault on its own: the admin's check clears the flag.
+    ledger.sqlite.exec(`DROP TRIGGER fault_${table}; DELETE FROM flags`);
+  }
+  expect(calls.anthropic).toHaveLength(1);
+  expect(rows().map((r) => r.state)).toEqual(["settled"]);
+  // Free DeepL is refused the same way (its day count could not be written).
+  ledger.sqlite.exec("CREATE TRIGGER fault_days BEFORE UPDATE ON user_days BEGIN SELECT RAISE(IGNORE); END");
+  expect((await worker.fetch(translate(token), env())).status).toBe(503);
+  ledger.sqlite.exec("DROP TRIGGER fault_days");
+  expect(calls.deepl).toHaveLength(0);
+  // A trigger gone: no reservation is taken without it, until the Worker makes it again.
+  ledger.sqlite.exec("DROP TRIGGER reserve_totals");
+  expect((await worker.fetch(translate(token), env())).status).toBe(503);
+  expect(calls.deepl).toHaveLength(0);
+  resetSchemaForTests();
+  expect((await worker.fetch(translate(token), env())).status).toBe(200);
+  expect(calls.deepl).toHaveLength(1);
+  expect(dayCount()).toBe(2);
+});
+
+test("the day, the month and the request ID are judged when the request is written", async () => {
+  // 23:59:59.900 on 31 January in Japan; making the tables takes 200 ms.
+  await withClock(Date.parse("2027-01-31T14:59:59.900Z"), async (clock) => {
+    const token = await sign(claims({ exp: clock.ms / 1000 + 7200 }), accessKey);
+    const slow = { ...ledger, prepare: (sql) => ledger.prepare(sql), batch: async (list) => { clock.ms += 200; return ledger.batch(list); } };
+    expect((await worker.fetch(translate(token), env({ LEDGER: slow }))).status).toBe(200);
+    expect(rows().map((r) => [r.day, r.month])).toEqual([["2027-02-01", "2027-02"]]);
+    // A request whose ID became too old while waiting is refused, not reserved.
+    resetSchemaForTests();
+    const late = { ...ledger, prepare: (sql) => ledger.prepare(sql), batch: async (list) => { clock.ms += 11 * 60 * 1000; return ledger.batch(list); } };
+    const response = await worker.fetch(translate(token), env({ LEDGER: late }));
+    expect([response.status, await response.json()]).toEqual([400, { error: "request_id" }]);
+    expect(rows()).toHaveLength(1);
+    expect(calls.deepl).toHaveLength(1);
+  });
+});
+
+test("an answer over its reservation that cannot be written still stops paid requests", async () => {
+  await withClock(Date.now(), async (clock) => {
+    const token = await sign(claims({ exp: clock.ms / 1000 + 7200 }), accessKey);
+    // The ledger fails right after the answer: neither the cost nor the stop flag is written.
+    anthropicAnswer = () => { ledger.broken = true; return claudeReply("訳", { input_tokens: 90000, output_tokens: 2048 }); };
+    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(200);
+    ledger.broken = false;
+    anthropicAnswer = null;
+    expect(stopped()).toBe(false);
+    expect(rows().map((r) => r.state)).toEqual(["pending"]);
+    // Still pending: it holds the one paid slot, and once past 60 seconds paid requests stop.
+    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(429);
+    clock.ms += 61 * 1000;
+    const next = await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude());
+    expect([next.status, await next.json()]).toEqual([503, { error: "paused" }]);
+    expect(stopped()).toBe(true);
+    expect(calls.anthropic).toHaveLength(1);
+  });
+});
+
+test("a repeated request ID is written down on its first record, never sent again", async () => {
+  const token = await sign(claims(), accessKey);
+  const once = { ...body, requestId: newId() };
+  const request = () => new Request(API, { method: "POST", headers: { Origin: APP, "Content-Type": "application/json", "CF-Connecting-IP": "192.0.2.1", Authorization: `Bearer ${token}` }, body: JSON.stringify(once) });
+  expect((await worker.fetch(request(), env())).status).toBe(200);
+  expect((await worker.fetch(request(), env())).status).toBe(409);
+  expect((await worker.fetch(request(), env())).status).toBe(409);
+  expect(rows().map((r) => [r.state, r.repeats])).toEqual([["settled", 2]]);
+  expect(dayCount()).toBe(1);
+  expect(calls.deepl).toHaveLength(1);
 });
 
 test("the model list allows only priced models", () => {
