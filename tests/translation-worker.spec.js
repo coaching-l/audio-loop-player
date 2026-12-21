@@ -743,7 +743,9 @@ test("a stop flag that cannot be written keeps paid requests stopped anyway", as
     expect(rows().map((r) => r.state)).toEqual(["pending"]);
     expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(429);
     clock.ms += 61 * 1000;
-    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(503);
+    // The flag cannot be written, and that is noticed: "unavailable", not a plain "paused".
+    const lost = await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude());
+    expect([lost.status, await lost.json()]).toEqual([503, { error: "unavailable" }]);
     // The clean-up does not let it go either while the flag cannot be written.
     await worker.scheduled({}, { LEDGER: ledger });
     expect(rows().filter((r) => r.state !== "refused").map((r) => r.state)).toEqual(["pending"]);
@@ -755,6 +757,15 @@ test("a stop flag that cannot be written keeps paid requests stopped anyway", as
     expect(stopped()).toBe(true);
     expect(rows().filter((r) => r.state !== "refused").map((r) => r.state)).toEqual(["unknown"]);
     expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(503);
+    expect(calls.anthropic).toHaveLength(1);
+    // The admin's recovery (workers/translation/README.md): settle at the real cost first, then
+    // remove the flag. The month's total is then the real cost, and the budget is kept.
+    const tight = claude({ MONTHLY_BUDGET_MICRO_USD: "2300" });
+    ledger.sqlite.exec("UPDATE requests SET state = 'settled', actual = 10024 WHERE state = 'unknown'");
+    expect(monthCost()).toBe(10024);
+    ledger.sqlite.exec("DELETE FROM flags");
+    const after = await worker.fetch(translate(token, { ...body, engine: "anthropic" }), tight);
+    expect([after.status, await after.json()]).toEqual([429, { error: "budget" }]);
     expect(calls.anthropic).toHaveLength(1);
   });
 });

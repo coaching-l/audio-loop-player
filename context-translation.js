@@ -60,10 +60,17 @@ export async function translateContext(auth, path, source, language, context, si
     if (code === "result_unknown" || code === "duplicate") throw new Error(RESULT_UNKNOWN);
     if (response.status === 429 || response.status === 456)
       throw new Error("翻訳の利用上限に達しました。保存済みの訳は引き続き確認できます。");
-    if (!response.ok) throw new Error("翻訳サービスに接続できません。時間をおいてからお試しください。");
-    const result = await response.json();
-    if (result.provider !== ENGINES[engine]?.provider || typeof result.translation !== "string" || !result.translation.trim() || result.translation.length > 10000)
-      throw new Error("日本語訳を取得できませんでした。");
+    // The service answered, without a translation (already counted; a new try counts again).
+    if (code === "upstream_answer") throw new Error("日本語訳を取得できませんでした。");
+    // Refused for sure: by the Worker before sending, or by the free service (DeepL).
+    if (code === "upstream_rejected" || code === "unavailable" || code === "request_id" || [400, 403, 404, 413, 415].includes(response.status))
+      throw new Error("翻訳サービスに接続できません。時間をおいてからお試しください。");
+    // Anything else (a gateway timeout, an error page, an answer that cannot be read) may
+    // have been carried out and counted: result unknown (Codex's PR #40 review).
+    if (!response.ok) throw new Error(RESULT_UNKNOWN);
+    const result = await response.json().catch(() => null);
+    if (result?.provider !== ENGINES[engine]?.provider || typeof result.translation !== "string" || !result.translation.trim() || result.translation.length > 10000)
+      throw new Error(RESULT_UNKNOWN);
     return { translation: result.translation, provider: result.provider };
   } catch (error) {
     if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");

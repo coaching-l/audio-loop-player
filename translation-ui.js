@@ -137,6 +137,9 @@ export function setupTranslation({ context, save }) {
       retry.hidden = false;
       return;
     }
+    // Already unknown before this try: a try that fails without a definite answer (offline,
+    // busy, signed out) leaves it unknown.
+    const wasUnknown = Boolean(pendingKey) && unknown.has(pendingKey);
     const controller = new AbortController();
     request = controller;
     // Nothing is sent to a service the signed-in user has not approved on this device.
@@ -180,8 +183,9 @@ export function setupTranslation({ context, save }) {
       status.textContent = persisted ? `この端末に日本語訳を保存しました。${by}` : `日本語訳を表示しましたが、端末に保存できませんでした。${by}`;
     } catch (error) {
       if (controller.signal.aborted || request !== controller || active !== target) return;
-      // A definite answer (or not sent at all): nothing unknown left.
-      if (error.message !== RESULT_UNKNOWN) unknown.delete(pendingKey);
+      // A definite answer, or not sent at all: nothing unknown left from this try. One that
+      // was unknown before stays so until a translation arrives.
+      if (error.message !== RESULT_UNKNOWN && !wasUnknown) unknown.delete(pendingKey);
       if (error.message === SIGN_IN_REQUIRED) {
         status.textContent = "翻訳を使うにはログインが必要です。";
         signInBox.hidden = false;

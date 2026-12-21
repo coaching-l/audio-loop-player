@@ -323,8 +323,8 @@ test("limits, a changed service and an unknown result are explained; nothing is 
     "翻訳を一時停止しています。しばらくしてからお試しください。",
     "翻訳サービスが変更されました。「新しいバージョンに更新する」が表示されたら、更新してください。",
     "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。",
-    // An answer from a service the user did not approve is not shown.
-    "日本語訳を取得できませんでした。",
+    // An answer from a service the user did not approve is not shown (and may have been counted).
+    "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。",
   ]) {
     await expect(status).toHaveText(message);
     await expect(retry).toBeVisible();
@@ -463,4 +463,55 @@ test("a translation still on its way when the dialog closes is not sent again by
   await page.locator("#translation-retry").click();
   await expect(page.locator("#translation-result")).toHaveText("訳");
   expect(ids).toHaveLength(2);
+});
+
+test("a gateway timeout or an unreadable answer counts as unknown; a failed retry keeps it so", async ({ page, context }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const UNKNOWN = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
+  // Codex's PR #40 review: each of these may have been carried out and counted.
+  const answers = [
+    { status: 504, body: "<html>gateway timeout</html>" },
+    { status: 200, contentType: "application/json", body: "{ broken" },
+    { status: 200, json: { translation: "訳" } },
+  ];
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    const { language, domain } = route.request().postDataJSON();
+    sent.push(`${language}/${domain}`);
+    return route.fulfill(answers[sent.length - 1]);
+  });
+  const status = page.locator("#translation-status");
+  // Three contexts of the same sentence: en/coaching, en/general, zh-CN/general.
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  await expect(status).toHaveText(UNKNOWN);
+  await page.locator("#translation-domain").selectOption("general");
+  await expect.poll(() => sent.length).toBe(2);
+  await expect(status).toHaveText(UNKNOWN);
+  await page.locator("#translation-language").selectOption("zh-CN");
+  await expect.poll(() => sent.length).toBe(3);
+  await expect(status).toHaveText(UNKNOWN);
+  expect(sent).toEqual(["en/coaching", "en/general", "zh-CN/general"]);
+  // Opened again and walked through all three: told each time, nothing sent.
+  const walk = async () => {
+    await page.locator("#translation-close").click();
+    await page.locator(".sentence").nth(1).click();
+    await page.locator("#transcript-translate").click();
+    for (const [language, domain] of [["en", "coaching"], ["en", "general"], ["zh-CN", "general"]]) {
+      await page.locator("#translation-language").selectOption(language);
+      await page.locator("#translation-domain").selectOption(domain);
+      await expect(status).toHaveText(UNKNOWN);
+    }
+    await page.waitForTimeout(200);
+  };
+  await walk();
+  expect(sent).toHaveLength(3);
+  // A retry that cannot be sent (offline) leaves the earlier unknown result as it was.
+  await context.setOffline(true);
+  await page.locator("#translation-retry").click();
+  await expect(status).toContainText("オンライン");
+  await context.setOffline(false);
+  await walk();
+  expect(sent).toHaveLength(3);
 });
