@@ -407,3 +407,60 @@ test("a translation whose result never came back is not sent again by reopening 
   expect(ids).toHaveLength(2);
   expect(ids[1]).not.toBe(ids[0]);
 });
+
+test("an approval the device cannot keep is not carried to another sentence, even after going offline", async ({ page, context }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  await page.addInitScript(() => {
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "audio-loop-translation-approvals") throw new DOMException("full", "QuotaExceededError");
+      return set.call(this, key, value);
+    };
+  });
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    sent.push(route.request().postDataJSON().source);
+    return route.fulfill({ json: { provider: "deepl-context-v1", translation: "訳" } });
+  });
+  await openTranslation(page);
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  // Offline when the user approves: nothing is sent, and the approval is not kept
+  // (Codex's re-review of PR #40).
+  await context.setOffline(true);
+  await page.locator("#translation-consent-button").click();
+  await expect(page.locator("#translation-status")).toContainText("オンライン");
+  await page.locator("#translation-close").click();
+  await context.setOffline(false);
+  await page.locator(".sentence").nth(0).click();
+  await page.locator("#transcript-translate").click();
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  await page.waitForTimeout(300);
+  expect(sent).toEqual([]);
+});
+
+test("a translation still on its way when the dialog closes is not sent again by reopening it", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const ids = [];
+  let answer;
+  await page.route(`**${TEST_PATH}`, route => {
+    ids.push(route.request().postDataJSON().requestId);
+    if (ids.length === 1) { answer = route; return; }
+    return route.fulfill({ json: { provider: "deepl-context-v1", translation: "訳" } });
+  });
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  await expect.poll(() => ids.length).toBe(1);
+  // Closed while waiting (on a phone, leaving the app does the same): it may have been counted.
+  await page.locator("#translation-close").click();
+  await page.locator(".sentence").nth(1).click();
+  await page.locator("#transcript-translate").click();
+  await expect(page.locator("#translation-status")).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。");
+  await page.waitForTimeout(300);
+  expect(ids).toHaveLength(1);
+  await answer.abort().catch(() => {});
+  await page.locator("#translation-retry").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  expect(ids).toHaveLength(2);
+});

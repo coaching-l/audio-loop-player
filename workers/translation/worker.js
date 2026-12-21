@@ -485,6 +485,10 @@ export const SCHEMA = [
       NOT EXISTS (SELECT 1 FROM user_months WHERE user_id = NEW.user_id AND month = NEW.month);
     INSERT OR IGNORE INTO flags (name, reason, set_at)
       SELECT 'paid_stop', 'actual_over_reserved', NEW.created_at WHERE NEW.actual > OLD.reserved;
+    -- Over its reservation: settled only once the stop flag is really there (else the request
+    -- stays pending, which also stops paid requests after 60 seconds).
+    SELECT RAISE(ABORT, 'ledger_flag') WHERE NEW.actual > OLD.reserved AND
+      NOT EXISTS (SELECT 1 FROM flags WHERE name = 'paid_stop');
   END`,
   `CREATE TRIGGER IF NOT EXISTS cancel_totals AFTER UPDATE OF state ON requests
     WHEN OLD.state = 'pending' AND NEW.state = 'cancelled'
@@ -570,9 +574,11 @@ async function reserve(db, t) {
 // A refusal is written down (not counted). Its ID is used up: the app makes a new one each time.
 async function writeRefusal(db, t, code) {
   const date = japanDate(t.now);
-  await db.prepare(`INSERT OR IGNORE INTO requests
+  // The same ID again: counted on its first record instead.
+  await db.prepare(`INSERT INTO requests
     (user_id, request_id, created_at, day, month, engine, model, paid, chars, reserved, state, result, day_limit, budget)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'refused', ?10, ?11, ?12)`)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'refused', ?10, ?11, ?12)
+    ON CONFLICT (user_id, request_id) DO UPDATE SET repeats = repeats + 1`)
     .bind(t.user, t.id, t.now, date.slice(0, 10), date.slice(0, 7), t.engine, t.model, t.paid, t.chars, code, t.dayLimit, t.budget)
     .run().catch(() => {});
 }
@@ -595,8 +601,10 @@ async function finish(db, t, outcome, answer) {
   return answer;
 }
 
+// Sets the stop flag and checks it is really there (a write that changed nothing is an error).
 async function stopPaid(db, reason, now) {
   await db.prepare("INSERT OR IGNORE INTO flags (name, reason, set_at) VALUES ('paid_stop', ?1, ?2)").bind(reason, now).run();
+  if (!(await db.prepare("SELECT 1 AS ok FROM flags WHERE name = 'paid_stop'").first())) throw new Error("ledger_flag");
 }
 
 export async function cleanUp(db, now) {
@@ -608,8 +616,10 @@ export async function cleanUp(db, now) {
     db.prepare(`INSERT OR IGNORE INTO flags (name, reason, set_at) SELECT 'paid_stop', 'lost', ?1
       WHERE EXISTS (SELECT 1 FROM requests WHERE paid = 1 AND state = 'pending' AND created_at < ?2)`).bind(now, now - PAID_SLOT),
     // Any request whose Worker stopped halfway: unknown (still counted in full; for free
-    // DeepL that is the day's count only).
-    db.prepare("UPDATE requests SET state = 'unknown', result = 'lost' WHERE state = 'pending' AND created_at < ?1").bind(now - PAID_SLOT),
+    // DeepL that is the day's count only). A paid one only once the stop flag is there:
+    // until then it stays pending, which keeps paid requests stopped.
+    db.prepare(`UPDATE requests SET state = 'unknown', result = 'lost' WHERE state = 'pending' AND created_at < ?1
+      AND (paid = 0 OR EXISTS (SELECT 1 FROM flags WHERE name = 'paid_stop'))`).bind(now - PAID_SLOT),
     // Details after 30 days, except paid ones still waiting to be settled or checked (a free
     // one has no cost to check).
     db.prepare(`DELETE FROM requests WHERE created_at < ?1 AND

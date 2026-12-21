@@ -731,6 +731,34 @@ test("an answer over its reservation that cannot be written still stops paid req
   });
 });
 
+test("a stop flag that cannot be written keeps paid requests stopped anyway", async () => {
+  await withClock(Date.now(), async (clock) => {
+    const token = await sign(claims({ exp: clock.ms / 1000 + 7200 }), accessKey);
+    // A fault that silently ignores the flag's write (Codex's re-review of PR #40).
+    ledger.sqlite.exec("CREATE TRIGGER fault_flags BEFORE INSERT ON flags BEGIN SELECT RAISE(IGNORE); END");
+    anthropicAnswer = () => claudeReply("訳", { input_tokens: 90000, output_tokens: 2048 });
+    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(200);
+    anthropicAnswer = null;
+    // Over its reservation, and the flag is not there: not settled, so it holds the paid slot.
+    expect(rows().map((r) => r.state)).toEqual(["pending"]);
+    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(429);
+    clock.ms += 61 * 1000;
+    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(503);
+    // The clean-up does not let it go either while the flag cannot be written.
+    await worker.scheduled({}, { LEDGER: ledger });
+    expect(rows().filter((r) => r.state !== "refused").map((r) => r.state)).toEqual(["pending"]);
+    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(503);
+    expect(calls.anthropic).toHaveLength(1);
+    // Once the flag can be written: flagged first, then unknown; still stopped until the admin checks.
+    ledger.sqlite.exec("DROP TRIGGER fault_flags");
+    await worker.scheduled({}, { LEDGER: ledger });
+    expect(stopped()).toBe(true);
+    expect(rows().filter((r) => r.state !== "refused").map((r) => r.state)).toEqual(["unknown"]);
+    expect((await worker.fetch(translate(token, { ...body, engine: "anthropic" }), claude())).status).toBe(503);
+    expect(calls.anthropic).toHaveLength(1);
+  });
+});
+
 test("a repeated request ID is written down on its first record, never sent again", async () => {
   const token = await sign(claims(), accessKey);
   const once = { ...body, requestId: newId() };
@@ -739,6 +767,13 @@ test("a repeated request ID is written down on its first record, never sent agai
   expect((await worker.fetch(request(), env())).status).toBe(409);
   expect((await worker.fetch(request(), env())).status).toBe(409);
   expect(rows().map((r) => [r.state, r.repeats])).toEqual([["settled", 2]]);
+  // A refused ID sent again (here: another service than the admin chose) is counted the same way.
+  const other = { ...body, engine: "anthropic", requestId: newId() };
+  for (let i = 0; i < 2; i++) {
+    const response = await worker.fetch(new Request(API, { method: "POST", headers: { Origin: APP, "Content-Type": "application/json", "CF-Connecting-IP": "192.0.2.1", Authorization: `Bearer ${token}` }, body: JSON.stringify(other) }), env());
+    expect(response.status).toBe(409);
+  }
+  expect(rows().at(-1)).toMatchObject({ state: "refused", result: "engine_changed", repeats: 1 });
   expect(dayCount()).toBe(1);
   expect(calls.deepl).toHaveLength(1);
 });

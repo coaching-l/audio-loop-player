@@ -35,9 +35,10 @@ export function setupTranslation({ context, save }) {
   const auth = CONTEXT_TRANSLATION_URL ? createAuthClient({ apiOrigin: new URL(CONTEXT_TRANSLATION_URL).origin }) : null;
   const translatePath = CONTEXT_TRANSLATION_URL ? new URL(CONTEXT_TRANSLATION_URL).pathname : "";
   let active = null, request = null, press = null, suppress = null, signingIn = null, consentOnce = null;
-  // Translations whose result never came back (they may have been counted and paid for).
-  // Opening the same one again does not send it again by itself: the user is told, and
-  // decides with "もう一度翻訳する". Kept in memory only.
+  // Translations whose result never came back (they may have been counted and paid for),
+  // including one still on its way when the dialog closed. Opening the same one again does
+  // not send it again by itself: the user is told, and decides with "もう一度翻訳する".
+  // Kept in memory only.
   const unknown = new Set();
   // Approvals are kept per signed-in user on this device, so another person using the same
   // browser is asked again. Only a one-way hash of the user is stored, with the service name.
@@ -48,11 +49,12 @@ export function setupTranslation({ context, save }) {
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(who));
     return [...new Uint8Array(digest)].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
   }
-  async function approved() {
+  async function approved(target) {
     const user = await userHash();
     if (!user) return false;
-    // Not kept on this device: good for the one translation it was given for, then used up.
-    if (consentOnce?.user === user && consentOnce.engine === engine) {
+    // Not kept on this device: good for the one translation it was given for (the same
+    // dialog and sentence), then used up.
+    if (consentOnce?.user === user && consentOnce.engine === engine && consentOnce.target === target) {
       consentOnce = null;
       return true;
     }
@@ -62,7 +64,7 @@ export function setupTranslation({ context, save }) {
       return false;
     }
   }
-  async function approve() {
+  async function approve(target) {
     const user = await userHash();
     if (!user) return;
     try {
@@ -71,7 +73,7 @@ export function setupTranslation({ context, save }) {
       consentOnce = null;
     } catch {
       // Not kept on this device: this translation only, then asked again.
-      consentOnce = { user, engine };
+      consentOnce = { user, engine, target };
     }
   }
   function cancelPress() {
@@ -90,6 +92,7 @@ export function setupTranslation({ context, save }) {
     auth.cancelSignIn();
   }
   function close() {
+    consentOnce = null;
     cancelPress();
     cancelRequest();
     cancelSignIn();
@@ -138,7 +141,7 @@ export function setupTranslation({ context, save }) {
     request = controller;
     // Nothing is sent to a service the signed-in user has not approved on this device.
     if (CONTEXT_TRANSLATION_URL && navigator.onLine !== false && auth.signedIn()) {
-      const ok = engine && await approved();
+      const ok = engine && await approved(target);
       if (controller.signal.aborted || request !== controller || active !== target) return;
       if (!ok) {
         request = null;
@@ -147,10 +150,15 @@ export function setupTranslation({ context, save }) {
         return;
       }
     }
+    // Not sent this time (offline, or not signed in): an approval given for it is not kept.
+    else consentOnce = null;
     status.textContent = "日本語に翻訳しています…";
     try {
       let text, provider = TRANSLATION_PROVIDER;
       if (CONTEXT_TRANSLATION_URL) {
+        // From here it may reach the service. Until a definite answer, it counts as unknown,
+        // also if the dialog is closed while waiting.
+        unknown.add(pendingKey);
         const result = await translateContext(auth, translatePath, target.source, sourceLanguage, translationContext, controller.signal, { engine });
         text = result.translation;
         provider = result.provider;
@@ -172,13 +180,14 @@ export function setupTranslation({ context, save }) {
       status.textContent = persisted ? `この端末に日本語訳を保存しました。${by}` : `日本語訳を表示しましたが、端末に保存できませんでした。${by}`;
     } catch (error) {
       if (controller.signal.aborted || request !== controller || active !== target) return;
+      // A definite answer (or not sent at all): nothing unknown left.
+      if (error.message !== RESULT_UNKNOWN) unknown.delete(pendingKey);
       if (error.message === SIGN_IN_REQUIRED) {
         status.textContent = "翻訳を使うにはログインが必要です。";
         signInBox.hidden = false;
         return;
       }
       // No automatic resend: the user decides, knowing it may count again.
-      if (error.message === RESULT_UNKNOWN) unknown.add(pendingKey);
       status.textContent = error.message === RESULT_UNKNOWN ? RESULT_UNKNOWN_MESSAGE : error.message;
       retry.hidden = false;
     } finally {
@@ -253,7 +262,7 @@ export function setupTranslation({ context, save }) {
   $("translation-consent-button").addEventListener("click", async () => {
     if (!active) return;
     const target = active;
-    await approve();
+    await approve(target);
     if (dialog.open && active === target) void translate({ confirmed: true });
   });
   const signInMessages = {
