@@ -1,5 +1,8 @@
-import { CONTEXT_TRANSLATION_URL } from "./translation-config.js";
-import { CONTEXT_PROVIDER, SIGN_IN_REQUIRED, sentenceContext, contextKey, translateContext } from "./context-translation.js";
+import { CONTEXT_TRANSLATION_URL, CONTEXT_TRANSLATION_ENGINE } from "./translation-config.js";
+import {
+  ENGINES, CONTEXT_PROVIDERS, SIGN_IN_REQUIRED, RESULT_UNKNOWN, RESULT_UNKNOWN_MESSAGE,
+  providerName, sentenceContext, contextKey, translateContext,
+} from "./context-translation.js";
 import { createAuthClient } from "./auth-client.js";
 import { translateJapanese, TRANSLATION_PROVIDER } from "./translation.js";
 
@@ -11,11 +14,18 @@ export function setupTranslation({ context, save }) {
   const language = $("translation-language");
   const domain = $("translation-domain");
   $("translation-domain-field").hidden = !CONTEXT_TRANSLATION_URL;
-  if (CONTEXT_TRANSLATION_URL) {
-    for (const note of document.querySelectorAll(".translation-service-note"))
-      note.textContent = "翻訳する文と前後各1文・文脈の指定を、Cloudflareを経由してDeepLへ送信します。個人情報や機密情報を含む文は翻訳しないでください。翻訳には誤りが含まれる場合があります。";
-    $("translation-provider-note").textContent = "翻訳：DeepL（運営者の無料クレジットの範囲内。上限に達すると新しい翻訳は停止します）";
+  // The service the admin chose. Named before anything is sent (ARCHITECTURE 7.5).
+  const engine = ENGINES[CONTEXT_TRANSLATION_ENGINE] ? CONTEXT_TRANSLATION_ENGINE : null;
+  const serviceNote = engine
+    ? `翻訳する文と前後各1文・文脈の指定を、Cloudflareを経由して${ENGINES[engine].name}へ送信します。個人情報や機密情報を含む文は翻訳しないでください。翻訳には誤りが含まれる場合があります。`
+    : "";
+  if (CONTEXT_TRANSLATION_URL && engine) {
+    for (const note of document.querySelectorAll(".translation-service-note")) note.textContent = serviceNote;
+    $("translation-provider-note").textContent = `翻訳：${ENGINES[engine].name}（運営者が選んだサービス。1人1日の回数と、月の予算に上限があります。上限に達すると新しい翻訳は停止します）`;
+    // Short: the full note is shown just below in the same dialog.
+    $("translation-consent-text").textContent = `送信先：${ENGINES[engine].name}（翻訳する文と前後各1文を送ります。下の説明を確認してください）`;
   }
+  const consentBox = $("translation-consent");
   const status = $("translation-status");
   const output = $("translation-result");
   const retry = $("translation-retry");
@@ -24,7 +34,38 @@ export function setupTranslation({ context, save }) {
   // Sign-in for the translation Worker (Cloudflare Access). The token stays in memory.
   const auth = CONTEXT_TRANSLATION_URL ? createAuthClient({ apiOrigin: new URL(CONTEXT_TRANSLATION_URL).origin }) : null;
   const translatePath = CONTEXT_TRANSLATION_URL ? new URL(CONTEXT_TRANSLATION_URL).pathname : "";
-  let active = null, request = null, press = null, suppress = null, signingIn = null;
+  let active = null, request = null, press = null, suppress = null, signingIn = null, consentOnce = null;
+  // Approvals are kept per signed-in user on this device, so another person using the same
+  // browser is asked again. Only a one-way hash of the user is stored, with the service name.
+  const APPROVALS = "audio-loop-translation-approvals";
+  async function userHash() {
+    const who = auth.identity();
+    if (!who) return null;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(who));
+    return [...new Uint8Array(digest)].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  async function approved() {
+    const user = await userHash();
+    if (!user) return false;
+    if (consentOnce?.user === user && consentOnce.engine === engine) return true;
+    try {
+      return JSON.parse(localStorage.getItem(APPROVALS) || "{}")?.[user] === engine;
+    } catch {
+      return false;
+    }
+  }
+  async function approve() {
+    const user = await userHash();
+    if (!user) return;
+    try {
+      const all = JSON.parse(localStorage.getItem(APPROVALS) || "{}");
+      localStorage.setItem(APPROVALS, JSON.stringify({ ...(all && typeof all === "object" ? all : {}), [user]: engine }));
+      consentOnce = null;
+    } catch {
+      // Not kept on this device: this translation only, then asked again next time.
+      consentOnce = { user, engine };
+    }
+  }
   function cancelPress() {
     clearTimeout(press?.timer);
     press = null;
@@ -61,25 +102,45 @@ export function setupTranslation({ context, save }) {
     output.textContent = "";
     retry.hidden = true;
     signInBox.hidden = true;
+    consentBox.hidden = true;
     const now = context();
     const saved = Array.isArray(now?.transcript.translations) ? now.transcript.translations : [];
     const translationContext = { ...target.context, domain: domain.value };
-    const cacheKey = contextKey(target.source, sourceLanguage, translationContext);
-    const provider = CONTEXT_TRANSLATION_URL ? CONTEXT_PROVIDER : TRANSLATION_PROVIDER;
-    const cached = saved.find((item) => item?.provider === provider && (!CONTEXT_TRANSLATION_URL || item.contextKey === cacheKey) &&
+    // A saved translation from any of the services is used again: switching the service
+    // never pays twice for the same sentence. Old MyMemory translations are not reused.
+    const cached = saved.find((item) => (CONTEXT_TRANSLATION_URL
+      ? CONTEXT_PROVIDERS.includes(item?.provider) && item.contextKey === contextKey(target.source, sourceLanguage, translationContext, item.provider)
+      : item?.provider === TRANSLATION_PROVIDER) &&
       item.source === target.source && item.language === sourceLanguage && typeof item.text === "string" && item.text);
     if (cached) {
       output.textContent = cached.text;
-      status.textContent = "保存済みの日本語訳";
+      const name = providerName(cached.provider);
+      status.textContent = name ? `保存済みの日本語訳（翻訳：${name}）` : "保存済みの日本語訳";
       return;
     }
     const controller = new AbortController();
     request = controller;
+    // Nothing is sent to a service the signed-in user has not approved on this device.
+    if (CONTEXT_TRANSLATION_URL && navigator.onLine !== false && auth.signedIn()) {
+      const ok = engine && await approved();
+      if (controller.signal.aborted || request !== controller || active !== target) return;
+      if (!ok) {
+        request = null;
+        status.textContent = engine ? "翻訳する前に、送信先を確認してください。" : "翻訳サービスの設定を確認できません。";
+        consentBox.hidden = !engine;
+        return;
+      }
+    }
     status.textContent = "日本語に翻訳しています…";
     try {
-      const text = CONTEXT_TRANSLATION_URL
-        ? await translateContext(auth, translatePath, target.source, sourceLanguage, translationContext, controller.signal)
-        : await translateJapanese(target.source, sourceLanguage, controller.signal);
+      let text, provider = TRANSLATION_PROVIDER;
+      if (CONTEXT_TRANSLATION_URL) {
+        const result = await translateContext(auth, translatePath, target.source, sourceLanguage, translationContext, controller.signal, { engine });
+        text = result.translation;
+        provider = result.provider;
+      } else {
+        text = await translateJapanese(target.source, sourceLanguage, controller.signal);
+      }
       if (controller.signal.aborted || request !== controller || active !== target) return;
       const current = context();
       if (!current || current.key !== target.key || current.transcript.text !== target.script) return;
@@ -87,10 +148,11 @@ export function setupTranslation({ context, save }) {
       const entries = Array.isArray(current.transcript.translations) ? current.transcript.translations : [];
       current.transcript.translations = [...entries.filter((entry) =>
         entry?.source !== target.source || entry?.language !== sourceLanguage), {
-        provider, contextKey: cacheKey, source: target.source, language: sourceLanguage, text,
+        provider, contextKey: contextKey(target.source, sourceLanguage, translationContext, provider), source: target.source, language: sourceLanguage, text,
       }].slice(-200);
       const persisted = save(current.key, current.transcript);
-      status.textContent = persisted ? "この端末に日本語訳を保存しました。" : "日本語訳を表示しましたが、端末に保存できませんでした。";
+      const by = CONTEXT_TRANSLATION_URL && providerName(provider) ? `（翻訳：${providerName(provider)}）` : "";
+      status.textContent = persisted ? `この端末に日本語訳を保存しました。${by}` : `日本語訳を表示しましたが、端末に保存できませんでした。${by}`;
     } catch (error) {
       if (controller.signal.aborted || request !== controller || active !== target) return;
       if (error.message === SIGN_IN_REQUIRED) {
@@ -98,7 +160,8 @@ export function setupTranslation({ context, save }) {
         signInBox.hidden = false;
         return;
       }
-      status.textContent = error.message;
+      // No automatic resend: the user decides, knowing it may count again.
+      status.textContent = error.message === RESULT_UNKNOWN ? RESULT_UNKNOWN_MESSAGE : error.message;
       retry.hidden = false;
     } finally {
       if (request === controller) request = null;
@@ -169,6 +232,12 @@ export function setupTranslation({ context, save }) {
     void translate();
   });
   retry.addEventListener("click", () => void translate());
+  $("translation-consent-button").addEventListener("click", async () => {
+    if (!active) return;
+    const target = active;
+    await approve();
+    if (dialog.open && active === target) void translate();
+  });
   const signInMessages = {
     popup_blocked: "ログイン用の小窓を開けませんでした。ポップアップを許可してから、もう一度お試しください。",
     timeout: "ログインが完了しませんでした。もう一度お試しください。",

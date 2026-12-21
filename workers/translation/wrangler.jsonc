@@ -4,7 +4,17 @@
   "compatibility_date": "2026-11-11",
   // TEAM_DOMAIN and ACCESS_AUD (the Access application for /auth/*) must be set, or nothing
   // is translated. BLOCKED_EMAILS (comma-separated) stops listed users at once.
-  "vars": { "ALLOWED_ORIGIN": "https://tools.coaching-l.net", "ENABLED": "false", "TEAM_DOMAIN": "", "ACCESS_AUD": "", "BLOCKED_EMAILS": "" },
+  // TRANSLATION_ENGINE is the one service used (deepl, openai or anthropic); its key is a
+  // secret (DEEPL_API_KEY, OPENAI_API_KEY or ANTHROPIC_API_KEY), never written here.
+  "vars": {
+    "ALLOWED_ORIGIN": "https://tools.coaching-l.net", "ENABLED": "false", "TEAM_DOMAIN": "", "ACCESS_AUD": "", "BLOCKED_EMAILS": "",
+    "TRANSLATION_ENGINE": "deepl", "DAILY_LIMIT_PER_USER": "50", "MONTHLY_BUDGET_MICRO_USD": "1500000"
+  },
   "ratelimits": [{ "name": "TRANSLATION_RATE", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }],
+  // The ledger (ARCHITECTURE 7.3). The Worker makes its tables itself. database_id: the ID
+  // of the D1 database the admin creates (not a secret, but set when it exists).
+  "d1_databases": [{ "binding": "LEDGER", "database_name": "coaching-l-translation-ledger", "database_id": "" }],
+  // Daily clean-up of old records (UTC; 18:10 UTC is 3:10 in Japan).
+  "triggers": { "crons": ["10 18 * * *"] },
   "observability": { "enabled": false }
 }

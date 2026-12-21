@@ -78,5 +78,17 @@ export function createAuthClient({ apiOrigin, timeout = 5 * 60 * 1000 }) {
     return response;
   }
 
-  return { signIn, cancelSignIn, signOut, call, signedIn };
+  // Who is signed in, read from the token (issuer and user number, no email), only to keep
+  // per-user settings on this device apart. The Worker verifies the token; this does not.
+  function identity() {
+    if (!signedIn()) return null;
+    try {
+      const claims = JSON.parse(atob(session.token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+      return typeof claims.iss === "string" && typeof claims.sub === "string" && claims.sub ? `${claims.iss}|${claims.sub}` : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return { signIn, cancelSignIn, signOut, call, signedIn, identity };
 }

@@ -1,16 +1,41 @@
-export const CONTEXT_PROVIDER = "deepl-context-v1";
+// Translation services the Worker may use. Which one is used is the admin's choice
+// (translation-config.js); each translation is saved with the service that made it.
+export const ENGINES = {
+  deepl: { provider: "deepl-context-v1", name: "DeepL", url: "https://www.deepl.com/" },
+  openai: { provider: "openai-context-v1", name: "OpenAI", url: "https://openai.com/" },
+  anthropic: { provider: "anthropic-context-v1", name: "Anthropic（Claude）", url: "https://www.anthropic.com/" },
+};
+export const CONTEXT_PROVIDER = ENGINES.deepl.provider;
+export const CONTEXT_PROVIDERS = Object.values(ENGINES).map((engine) => engine.provider);
+export const providerName = (provider) => Object.values(ENGINES).find((engine) => engine.provider === provider)?.name || "";
 export function sentenceContext(sentences, index, domain = "coaching") {
   const clip = (text) => [...String(text || "")].slice(0, 1500).join("");
   return { domain, before: clip(sentences[index - 1]?.text), after: clip(sentences[index + 1]?.text) };
 }
-export function contextKey(source, language, context) {
-  return JSON.stringify([CONTEXT_PROVIDER, source, language, context.domain, context.before, context.after]);
+export function contextKey(source, language, context, provider = CONTEXT_PROVIDER) {
+  return JSON.stringify([provider, source, language, context.domain, context.before, context.after]);
 }
 // Thrown when the user must sign in (or sign in again) before translating.
 export const SIGN_IN_REQUIRED = "sign_in_required";
+// Thrown when the request may have been carried out (and counted) but no answer came back.
+export const RESULT_UNKNOWN = "result_unknown";
+export const RESULT_UNKNOWN_MESSAGE = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
 
-// auth: the sign-in client (auth-client.js) for the Worker; path: "/translate".
-export async function translateContext(auth, path, source, language, context, signal) {
+// A new ID for each translation the user starts (UUID v7: the time comes first). The Worker
+// takes each ID once, so the same request is never carried out twice.
+export function newRequestId(now = Date.now()) {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  let time = now;
+  for (let i = 5; i >= 0; i--) { bytes[i] = time % 256; time = Math.floor(time / 256); }
+  bytes[6] = 0x70 | (bytes[6] & 0x0f);
+  bytes[8] = 0x80 | (bytes[8] & 0x3f);
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// auth: the sign-in client (auth-client.js) for the Worker; path: "/v2/translate".
+// engine: the service the user approved. Never sent again automatically.
+export async function translateContext(auth, path, source, language, context, signal, { engine, requestId = newRequestId() } = {}) {
   if (navigator.onLine === false) throw new Error("日本語翻訳機能はオンラインのときに利用できます。保存済みの訳はオフラインでも確認できます。");
   if (!auth.signedIn()) throw new Error(SIGN_IN_REQUIRED);
   const controller = new AbortController();
@@ -19,25 +44,31 @@ export async function translateContext(auth, path, source, language, context, si
   signal?.addEventListener("abort", abort, { once: true });
   const timer = setTimeout(abort, 15000);
   try {
-    const response = await auth.call(path, { source, language, ...context }, { signal: controller.signal });
+    const response = await auth.call(path, { source, language, ...context, engine, requestId }, { signal: controller.signal });
     if (response.status === 401) throw new Error(SIGN_IN_REQUIRED);
-    if (response.status === 403) {
-      const body = await response.json().catch(() => ({}));
-      if (body?.error === "not_allowed")
-        throw new Error("このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。");
-    }
+    const body = response.ok ? null : await response.json().catch(() => ({}));
+    const code = body?.error;
+    if (response.status === 403 && code === "not_allowed")
+      throw new Error("このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。");
+    if (response.status === 409 && code === "engine_changed")
+      throw new Error("翻訳サービスが変更されました。「新しいバージョンに更新する」が表示されたら、更新してください。");
+    if (code === "daily_limit")
+      throw new Error(`今日の翻訳の上限（${Number.isSafeInteger(body.limit) ? body.limit : 50}回）に達しました。明日またお使いください。`);
+    if (code === "budget") throw new Error("今月の翻訳の上限に達しました。来月またお使いください。");
+    if (code === "busy") throw new Error("混み合っています。もう一度お試しください。");
+    if (code === "paused") throw new Error("翻訳を一時停止しています。しばらくしてからお試しください。");
+    if (code === "result_unknown" || code === "duplicate") throw new Error(RESULT_UNKNOWN);
     if (response.status === 429 || response.status === 456)
       throw new Error("翻訳の利用上限に達しました。保存済みの訳は引き続き確認できます。");
     if (!response.ok) throw new Error("翻訳サービスに接続できません。時間をおいてからお試しください。");
     const result = await response.json();
-    if (result.provider !== CONTEXT_PROVIDER || typeof result.translation !== "string" || !result.translation.trim() || result.translation.length > 10000)
+    if (result.provider !== ENGINES[engine]?.provider || typeof result.translation !== "string" || !result.translation.trim() || result.translation.length > 10000)
       throw new Error("日本語訳を取得できませんでした。");
-    return result.translation;
+    return { translation: result.translation, provider: result.provider };
   } catch (error) {
     if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
-    if (controller.signal.aborted) throw new Error("翻訳に時間がかかっています。もう一度お試しください。");
-    if (error.message === SIGN_IN_REQUIRED) throw error;
-    if (error instanceof TypeError) throw new Error("翻訳サービスに接続できません。時間をおいてからお試しください。");
+    // Sent, but no answer in time, or the connection broke: it may have been counted.
+    if (controller.signal.aborted || error instanceof TypeError) throw new Error(RESULT_UNKNOWN);
     throw error;
   } finally {
     clearTimeout(timer);
