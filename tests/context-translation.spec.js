@@ -2,13 +2,30 @@ import { CONTEXT_TRANSLATION_URL } from "../translation-config.js";
 import { test, expect } from "@playwright/test";
 import { makeWav } from "./fixtures/make-audio.mjs";
 
-const TOKEN = "test-header.test-claims.test-signature";
+// A token shaped like the one Access signs (the page reads only iss and sub from it, to
+// keep each user's approval apart; the Worker checks the signature).
+const fakeToken = (sub) => ["e30", Buffer.from(JSON.stringify({ iss: "https://test.cloudflareaccess.com", sub })).toString("base64url"), "test-signature"].join(".");
+const TOKEN = fakeToken("user-1");
+const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const TEST_PATH = "/__test-context-translation";
+// The page posts JSON, so a request to the Worker's own origin would first send a CORS
+// preflight. WebKit sent that preflight to the real Worker, which refuses this origin,
+// so no translation arrived. The test endpoint is on the page's own origin instead:
+// no preflight in any browser, and nothing reaches the production Worker.
+async function testConfig(page, engine = "deepl") {
+  await page.route("**/translation-config.js", route => route.fulfill({
+    contentType: "text/javascript",
+    body: `export const CONTEXT_TRANSLATION_URL = new URL(${JSON.stringify(TEST_PATH)}, location.href).href;
+export const CONTEXT_TRANSLATION_ENGINE = ${JSON.stringify(engine)};`,
+  }));
+}
+const CONSENT = "翻訳する前に、送信先を確認してください。";
 // Plays the Worker's sign-in window: Access has signed the user in, and the page hands the
 // token to the app that opened it (as workers/translation/worker.js does), for its state.
 // With manual, the window waits until the test calls window.finish() in it (the page itself
 // is served at once: a window whose page never arrives is not reported as a popup), or
 // window.refuse(): the Worker's answer for a user on BLOCKED_EMAILS (no token).
-async function fakeSignIn(page, { manual = false } = {}) {
+async function fakeSignIn(page, { manual = false, token = TOKEN } = {}) {
   const opened = [];
   // On the context: the sign-in window is a page of its own.
   await page.context().route((url) => url.pathname === "/auth/handoff", async (route) => {
@@ -16,7 +33,7 @@ async function fakeSignIn(page, { manual = false } = {}) {
     return route.fulfill({ contentType: "text/html", body: `<!doctype html><script>
 window.finish = () => {
   const state = new URL(location.href).searchParams.get("state");
-  opener.postMessage({ type: "audio-loop-auth", state, token: ${JSON.stringify(TOKEN)}, exp: Math.floor(Date.now() / 1000) + 600 }, location.origin);
+  opener.postMessage({ type: "audio-loop-auth", state, token: ${JSON.stringify(token)}, exp: Math.floor(Date.now() / 1000) + 600 }, location.origin);
   close();
 };
 window.refuse = () => {
@@ -39,15 +56,7 @@ async function signIn(page) {
 test.use({ serviceWorkers: "block" });
 
 test("context translation sends adjacent sentences, separates cached contexts and works offline", async ({ page, context }) => {
-  // The page posts JSON, so a request to the Worker's own origin would first send a CORS
-  // preflight. WebKit sent that preflight to the real Worker, which refuses this origin,
-  // so no translation arrived. The test endpoint is on the page's own origin instead:
-  // no preflight in any browser, and nothing reaches the production Worker.
-  const TEST_PATH = "/__test-context-translation";
-  await page.route("**/translation-config.js", route => route.fulfill({
-    contentType: "text/javascript",
-    body: `export const CONTEXT_TRANSLATION_URL = new URL(${JSON.stringify(TEST_PATH)}, location.href).href;`,
-  }));
+  await testConfig(page);
   const production = [];
   await page.route(CONTEXT_TRANSLATION_URL, route => {
     production.push(route.request().method());
@@ -71,16 +80,29 @@ test("context translation sends adjacent sentences, separates cached contexts an
   await page.locator("#transcript-translate").click();
   // Not signed in yet: nothing is sent until the user signs in, then it translates.
   await signIn(page);
+  // Signed in, but nothing is sent until the user approves the service named on screen.
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  await expect(page.locator("#translation-consent")).toBeVisible();
+  await expect(page.locator("#translation-consent-text")).toContainText("送信先：DeepL");
+  expect(requests).toEqual([]);
+  await page.locator("#translation-consent-button").click();
   await expect(page.locator("#translation-result")).toContainText("受け止め");
   await expect(page.locator("#translation-sign-in")).toBeHidden();
+  await expect(page.locator("#translation-consent")).toBeHidden();
   expect(opened).toHaveLength(1);
-  expect(requests).toEqual([{ source: "How does that sit with you?", language: "en", domain: "coaching", before: "A new possibility.", after: "Tell me more." }]);
+  const [{ requestId, ...first }] = requests;
+  expect(first).toEqual({ source: "How does that sit with you?", language: "en", domain: "coaching", before: "A new possibility.", after: "Tell me more.", engine: "deepl" });
+  expect(requestId).toMatch(UUID_V7);
   await expect(page.locator("#translation-dialog")).toContainText("Cloudflare");
   await expect(page.locator("#translation-provider-note")).toContainText("DeepL");
+  await expect(page.locator("#translation-provider-note")).toContainText("上限");
+  // Approved once: the next translation goes straight out, with a new ID.
   await page.locator("#translation-domain").selectOption("general");
   await expect.poll(() => requests.length).toBe(2);
-  await expect(page.locator("#translation-status")).toContainText("保存しました");
+  await expect(page.locator("#translation-status")).toHaveText("この端末に日本語訳を保存しました。（翻訳：DeepL）");
   expect(requests[1].domain).toBe("general");
+  expect(requests[1].requestId).toMatch(UUID_V7);
+  expect(requests[1].requestId).not.toBe(requestId);
   await page.locator("#translation-close").click();
   await page.reload();
   await page.locator("#audio-list .audio-open").first().click();
@@ -88,7 +110,7 @@ test("context translation sends adjacent sentences, separates cached contexts an
   await page.locator(".sentence").nth(1).click();
   await context.setOffline(true);
   await page.locator("#transcript-translate").click();
-  await expect(page.locator("#translation-status")).toHaveText("保存済みの日本語訳");
+  await expect(page.locator("#translation-status")).toHaveText("保存済みの日本語訳（翻訳：DeepL）");
   expect(requests).toHaveLength(2);
   await page.locator("#translation-domain").selectOption("coaching");
   await expect(page.locator("#translation-status")).toContainText("オンライン");
@@ -97,11 +119,7 @@ test("context translation sends adjacent sentences, separates cached contexts an
 });
 
 test("a sign-in the Worker no longer accepts asks to sign in again; a blocked user is told so", async ({ page }) => {
-  const TEST_PATH = "/__test-context-translation";
-  await page.route("**/translation-config.js", route => route.fulfill({
-    contentType: "text/javascript",
-    body: `export const CONTEXT_TRANSLATION_URL = new URL(${JSON.stringify(TEST_PATH)}, location.href).href;`,
-  }));
+  await testConfig(page);
   const opened = await fakeSignIn(page, { manual: true });
   const answers = [];
   let next = { status: 401, json: { error: "unauthenticated" } };
@@ -129,6 +147,9 @@ test("a sign-in the Worker no longer accepts asks to sign in again; a blocked us
   });
   await expect(page.locator("#translation-dialog")).toBeVisible();
   await popup.evaluate(() => window.finish());
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  expect(answers).toEqual([]);
+  await page.locator("#translation-consent-button").click();
   // The Worker answers 401 (say, the session ended): sign in again, no retry button.
   await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。");
   await expect(page.locator("#translation-sign-in")).toBeVisible();
@@ -152,11 +173,7 @@ test("a sign-in the Worker no longer accepts asks to sign in again; a blocked us
 });
 
 test("a sign-in left halfway never translates another sentence and never blocks the button", async ({ page }) => {
-  const TEST_PATH = "/__test-context-translation";
-  await page.route("**/translation-config.js", route => route.fulfill({
-    contentType: "text/javascript",
-    body: `export const CONTEXT_TRANSLATION_URL = new URL(${JSON.stringify(TEST_PATH)}, location.href).href;`,
-  }));
+  await testConfig(page);
   const opened = await fakeSignIn(page, { manual: true });
   const sent = [];
   await page.route(`**${TEST_PATH}`, route => {
@@ -208,7 +225,383 @@ test("a sign-in left halfway never translates another sentence and never blocks 
   await abandoned.close();
   const done = await startSignIn();
   await done.evaluate(() => window.finish());
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  expect(sent).toEqual([]);
+  await page.locator("#translation-consent-button").click();
   await expect(page.locator("#translation-result")).toHaveText("訳");
   expect(sent).toEqual(["How does that sit with you?"]);
   expect(opened).toHaveLength(4);
+});
+
+async function openTranslation(page) {
+  await page.goto("/");
+  await page.locator("#file-input").setInputFiles({ name: "context.wav", mimeType: "audio/wav", buffer: makeWav(4) });
+  await expect(page.locator("#play")).toBeEnabled();
+  await page.locator("#transcript-paste").click();
+  await page.locator("#transcript-input").fill("A new possibility. How does that sit with you?");
+  await page.locator('#transcript-editor button[type="submit"]').click();
+  await page.locator(".sentence").nth(1).click();
+  await page.locator("#transcript-translate").click();
+  await signIn(page);
+}
+
+test("each user approves each service once on this device, before anything is sent", async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  const sent = [];
+  const visit = async (user, engine) => {
+    const page = await context.newPage();
+    await testConfig(page, engine);
+    await fakeSignIn(page, { token: fakeToken(user) });
+    await page.route(`**${TEST_PATH}`, route => {
+      const body = route.request().postDataJSON();
+      sent.push(`${user}:${body.engine}`);
+      const provider = { deepl: "deepl-context-v1", anthropic: "anthropic-context-v1" }[body.engine];
+      return route.fulfill({ json: { provider, translation: `訳-${body.engine}` } });
+    });
+    await openTranslation(page);
+    return page;
+  };
+  // User 1 approves DeepL.
+  let page = await visit("user-1", "deepl");
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  await page.locator("#translation-consent-button").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳-deepl");
+  await page.close();
+  // The same user on this device: no question again. (A new upload, so no saved translation.)
+  page = await visit("user-1", "deepl");
+  await expect(page.locator("#translation-result")).toHaveText("訳-deepl");
+  await expect(page.locator("#translation-consent")).toBeHidden();
+  await page.close();
+  // Another user on the same browser is asked again.
+  page = await visit("user-2", "deepl");
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  expect(sent).toEqual(["user-1:deepl", "user-1:deepl"]);
+  await page.close();
+  // The admin switched to Claude: user 1 is asked again, and the service is named.
+  page = await visit("user-1", "anthropic");
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  await expect(page.locator("#translation-consent-text")).toContainText("送信先：Anthropic（Claude）");
+  await expect(page.locator("#translation-provider-note")).toContainText("Anthropic（Claude）");
+  expect(sent).toHaveLength(2);
+  await page.locator("#translation-consent-button").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳-anthropic");
+  await expect(page.locator("#translation-status")).toHaveText("この端末に日本語訳を保存しました。（翻訳：Anthropic（Claude））");
+  expect(sent).toEqual(["user-1:deepl", "user-1:deepl", "user-1:anthropic"]);
+  // Only a hash of the user is kept, never the token or the user's name.
+  const kept = await page.evaluate(() => localStorage.getItem("audio-loop-translation-approvals"));
+  expect(kept).not.toContain("user-1");
+  expect(kept).not.toContain("cloudflareaccess");
+  await context.close();
+});
+
+test("limits, a changed service and an unknown result are explained; nothing is resent by itself", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const ids = [];
+  const answers = [
+    { status: 429, json: { error: "daily_limit", limit: 50 } },
+    { status: 429, json: { error: "budget" } },
+    { status: 429, json: { error: "busy" } },
+    { status: 503, json: { error: "paused" } },
+    { status: 409, json: { error: "engine_changed" } },
+    { status: 502, json: { error: "result_unknown" } },
+    { status: 200, json: { provider: "anthropic-context-v1", translation: "別のサービスの訳" } },
+    { status: 200, json: { provider: "deepl-context-v1", translation: "訳" } },
+  ];
+  await page.route(`**${TEST_PATH}`, route => {
+    ids.push(route.request().postDataJSON().requestId);
+    return route.fulfill(answers.shift());
+  });
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  const status = page.locator("#translation-status");
+  const retry = page.locator("#translation-retry");
+  for (const message of [
+    "今日の翻訳の上限（50回）に達しました。明日またお使いください。",
+    "今月の翻訳の上限に達しました。来月またお使いください。",
+    "混み合っています。もう一度お試しください。",
+    "翻訳を一時停止しています。しばらくしてからお試しください。",
+    "翻訳サービスが変更されました。「新しいバージョンに更新する」が表示されたら、更新してください。",
+    "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。",
+    // An answer from a service the user did not approve is not shown (and may have been counted).
+    "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。",
+  ]) {
+    await expect(status).toHaveText(message);
+    await expect(retry).toBeVisible();
+    const before = ids.length;
+    await page.waitForTimeout(300);
+    expect(ids).toHaveLength(before);
+    await retry.click();
+  }
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  expect(ids).toHaveLength(8);
+  // Every attempt the user started had its own ID.
+  expect(new Set(ids).size).toBe(8);
+  for (const id of ids) expect(id).toMatch(UUID_V7);
+});
+
+test("an approval the device cannot keep covers one translation only", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  await page.addInitScript(() => {
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "audio-loop-translation-approvals") throw new DOMException("full", "QuotaExceededError");
+      return set.call(this, key, value);
+    };
+  });
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    sent.push(route.request().postDataJSON().domain);
+    return route.fulfill({ json: { provider: "deepl-context-v1", translation: "訳" } });
+  });
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  // Not kept on this device: the next translation asks again, even in the same page
+  // (Codex's PR #40 review, M3), here another sentence after closing the dialog.
+  await page.locator("#translation-close").click();
+  await page.locator(".sentence").nth(0).click();
+  await page.locator("#transcript-translate").click();
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  expect(sent).toEqual(["coaching"]);
+  await page.locator("#translation-consent-button").click();
+  await expect.poll(() => sent).toEqual(["coaching", "coaching"]);
+  await page.locator("#translation-domain").selectOption("general");
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  expect(sent).toHaveLength(2);
+  // After a reload the user is asked again too.
+  await page.reload();
+  await page.locator("#audio-list .audio-open").first().click();
+  await page.locator(".sentence").nth(0).click();
+  await page.locator("#transcript-translate").click();
+  await signIn(page);
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  expect(sent).toHaveLength(2);
+});
+
+test("a translation whose result never came back is not sent again by reopening it", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const ids = [];
+  const answers = [{ status: 502, json: { error: "result_unknown" } }, { status: 200, json: { provider: "deepl-context-v1", translation: "訳" } }];
+  await page.route(`**${TEST_PATH}`, route => {
+    ids.push(route.request().postDataJSON().requestId);
+    return route.fulfill(answers.shift());
+  });
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  const status = page.locator("#translation-status");
+  await expect(status).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。");
+  // Closed and opened again (Codex's PR #40 review, M4): told again, nothing sent.
+  await page.locator("#translation-close").click();
+  await page.locator(".sentence").nth(1).click();
+  await page.locator("#transcript-translate").click();
+  await expect(status).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。");
+  await expect(page.locator("#translation-retry")).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(ids).toHaveLength(1);
+  // Only the user's choice sends it, with a new ID.
+  await page.locator("#translation-retry").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  expect(ids).toHaveLength(2);
+  expect(ids[1]).not.toBe(ids[0]);
+});
+
+test("an approval the device cannot keep is not carried to another sentence, even after going offline", async ({ page, context }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  await page.addInitScript(() => {
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "audio-loop-translation-approvals") throw new DOMException("full", "QuotaExceededError");
+      return set.call(this, key, value);
+    };
+  });
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    sent.push(route.request().postDataJSON().source);
+    return route.fulfill({ json: { provider: "deepl-context-v1", translation: "訳" } });
+  });
+  await openTranslation(page);
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  // Offline when the user approves: nothing is sent, and the approval is not kept
+  // (Codex's re-review of PR #40).
+  await context.setOffline(true);
+  await page.locator("#translation-consent-button").click();
+  await expect(page.locator("#translation-status")).toContainText("オンライン");
+  await page.locator("#translation-close").click();
+  await context.setOffline(false);
+  await page.locator(".sentence").nth(0).click();
+  await page.locator("#transcript-translate").click();
+  await expect(page.locator("#translation-status")).toHaveText(CONSENT);
+  await page.waitForTimeout(300);
+  expect(sent).toEqual([]);
+});
+
+test("a translation still on its way when the dialog closes is not sent again by reopening it", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const ids = [];
+  let answer;
+  await page.route(`**${TEST_PATH}`, route => {
+    ids.push(route.request().postDataJSON().requestId);
+    if (ids.length === 1) { answer = route; return; }
+    return route.fulfill({ json: { provider: "deepl-context-v1", translation: "訳" } });
+  });
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  await expect.poll(() => ids.length).toBe(1);
+  // Closed while waiting (on a phone, leaving the app does the same): it may have been counted.
+  await page.locator("#translation-close").click();
+  await page.locator(".sentence").nth(1).click();
+  await page.locator("#transcript-translate").click();
+  await expect(page.locator("#translation-status")).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。");
+  await page.waitForTimeout(300);
+  expect(ids).toHaveLength(1);
+  await answer.abort().catch(() => {});
+  await page.locator("#translation-retry").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  expect(ids).toHaveLength(2);
+});
+
+test("a gateway timeout or an unreadable answer counts as unknown; a failed retry keeps it so", async ({ page, context }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const UNKNOWN = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
+  // Codex's PR #40 review: each of these may have been carried out and counted.
+  const answers = [
+    { status: 504, body: "<html>gateway timeout</html>" },
+    { status: 200, contentType: "application/json", body: "{ broken" },
+    { status: 200, json: { translation: "訳" } },
+  ];
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    const { language, domain } = route.request().postDataJSON();
+    sent.push(`${language}/${domain}`);
+    return route.fulfill(answers[sent.length - 1]);
+  });
+  const status = page.locator("#translation-status");
+  // Three contexts of the same sentence: en/coaching, en/general, zh-CN/general.
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  await expect(status).toHaveText(UNKNOWN);
+  await page.locator("#translation-domain").selectOption("general");
+  await expect.poll(() => sent.length).toBe(2);
+  await expect(status).toHaveText(UNKNOWN);
+  await page.locator("#translation-language").selectOption("zh-CN");
+  await expect.poll(() => sent.length).toBe(3);
+  await expect(status).toHaveText(UNKNOWN);
+  expect(sent).toEqual(["en/coaching", "en/general", "zh-CN/general"]);
+  // Opened again and walked through all three: told each time, nothing sent.
+  const walk = async () => {
+    await page.locator("#translation-close").click();
+    await page.locator(".sentence").nth(1).click();
+    await page.locator("#transcript-translate").click();
+    for (const [language, domain] of [["en", "coaching"], ["en", "general"], ["zh-CN", "general"]]) {
+      await page.locator("#translation-language").selectOption(language);
+      await page.locator("#translation-domain").selectOption(domain);
+      await expect(status).toHaveText(UNKNOWN);
+    }
+    await page.waitForTimeout(200);
+  };
+  await walk();
+  expect(sent).toHaveLength(3);
+  // A retry that cannot be sent (offline) leaves the earlier unknown result as it was.
+  await context.setOffline(true);
+  await page.locator("#translation-retry").click();
+  await expect(status).toContainText("オンライン");
+  await context.setOffline(false);
+  await walk();
+  expect(sent).toHaveLength(3);
+});
+
+test("a service that answered without a translation is not sent again by reopening it; codes count only with their own status", async ({ page, context }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const UNKNOWN = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
+  const NO_TRANSLATION = "翻訳サービスは応答しましたが、日本語訳を取得できませんでした（1回として数えられています）。もう一度翻訳すると、もう1回数えられ、費用がかかる場合があります。";
+  // Codex's PR #40 review (M1, L1): counted (and charged) without a translation, and a
+  // gateway's 504 carrying a code the Worker sends only with another status.
+  const answers = [
+    { status: 502, json: { error: "upstream_answer" } },
+    { status: 504, json: { error: "unavailable" } },
+    { status: 504, json: { error: "busy" } },
+  ];
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    const { language, domain } = route.request().postDataJSON();
+    sent.push(`${language}/${domain}`);
+    return route.fulfill(answers[sent.length - 1] ?? { status: 200, json: { provider: "deepl-context-v1", translation: "訳" } });
+  });
+  const status = page.locator("#translation-status");
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  await expect(status).toHaveText(NO_TRANSLATION);
+  await expect(page.locator("#translation-retry")).toBeVisible();
+  await page.locator("#translation-domain").selectOption("general");
+  await expect.poll(() => sent.length).toBe(2);
+  await expect(status).toHaveText(UNKNOWN);
+  await page.locator("#translation-language").selectOption("zh-CN");
+  await expect.poll(() => sent.length).toBe(3);
+  await expect(status).toHaveText(UNKNOWN);
+  // Closed and opened again: each is told again, nothing is sent.
+  const reopen = async () => {
+    await page.locator("#translation-close").click();
+    await page.locator(".sentence").nth(1).click();
+    await page.locator("#transcript-translate").click();
+    for (const [language, domain, text] of [["en", "coaching", NO_TRANSLATION], ["en", "general", UNKNOWN], ["zh-CN", "general", UNKNOWN]]) {
+      await page.locator("#translation-language").selectOption(language);
+      await page.locator("#translation-domain").selectOption(domain);
+      await expect(status).toHaveText(text);
+    }
+    await page.waitForTimeout(200);
+  };
+  await reopen();
+  expect(sent).toHaveLength(3);
+  // A retry that cannot be sent (offline) keeps the earlier message.
+  await page.locator("#translation-language").selectOption("en");
+  await page.locator("#translation-domain").selectOption("coaching");
+  await expect(status).toHaveText(NO_TRANSLATION);
+  await context.setOffline(true);
+  await page.locator("#translation-retry").click();
+  await expect(status).toContainText("オンライン");
+  await context.setOffline(false);
+  await reopen();
+  expect(sent).toHaveLength(3);
+  // Only the user's retry sends it again, and a translation then clears it.
+  await page.locator("#translation-language").selectOption("en");
+  await page.locator("#translation-domain").selectOption("coaching");
+  await page.locator("#translation-retry").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  expect(sent).toHaveLength(4);
+});
+
+test("a code of the wrong type counts as unknown; a stopped Worker says it is paused", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  const UNKNOWN = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
+  // Codex's PR #40 review (L2, L3).
+  const answers = [
+    { status: 503, json: { error: ["unavailable"] } },
+    { status: 503, json: { error: "paused" } },
+  ];
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    sent.push(route.request().postDataJSON().domain);
+    return route.fulfill(answers[sent.length - 1]);
+  });
+  const status = page.locator("#translation-status");
+  await openTranslation(page);
+  await page.locator("#translation-consent-button").click();
+  await expect(status).toHaveText(UNKNOWN);
+  await page.locator("#translation-close").click();
+  await page.locator(".sentence").nth(1).click();
+  await page.locator("#transcript-translate").click();
+  await expect(status).toHaveText(UNKNOWN);
+  await page.waitForTimeout(200);
+  expect(sent).toEqual(["coaching"]);
+  await page.locator("#translation-domain").selectOption("general");
+  await expect(status).toHaveText("翻訳を一時停止しています。しばらくしてからお試しください。");
+  expect(sent).toEqual(["coaching", "general"]);
 });

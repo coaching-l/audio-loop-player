@@ -6,7 +6,7 @@ test.use({ serviceWorkers: "block" });
 
 // Legacy provider coverage remains explicit while production uses DeepL.
 test.beforeEach(async ({ page }) => {
-  await page.route("**/translation-config.js", route => route.fulfill({ contentType: "text/javascript", body: 'export const CONTEXT_TRANSLATION_URL = "";' }));
+  await page.route("**/translation-config.js", route => route.fulfill({ contentType: "text/javascript", body: 'export const CONTEXT_TRANSLATION_URL = ""; export const CONTEXT_TRANSLATION_ENGINE = "";' }));
   await page.route("**/", async route => {
     const response = await route.fetch();
     await route.fulfill({ response, body: (await response.text()).replace("connect-src 'self'", "connect-src 'self' https://api.mymemory.translated.net") });

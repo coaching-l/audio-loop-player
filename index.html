@@ -42,8 +42,8 @@
       content="端末の音声で、繰り返し聴く・声に出す。アップロード不要の語学学習プレーヤー。"
     />
     <title>音声リピートプレーヤー | COACHING-L</title>
-    <link rel="stylesheet" href="./style.css?v=76" />
-    <script type="module" src="./app.js?v=76"></script>
+    <link rel="stylesheet" href="./style.css?v=83" />
+    <script type="module" src="./app.js?v=83"></script>
   </head>
   <body>
     <main>
@@ -1019,6 +1019,10 @@
         </div>
         <p id="translation-status" class="small" role="status"></p>
         <p id="translation-result" class="translation-result" lang="ja"></p>
+        <div id="translation-consent" hidden>
+          <p id="translation-consent-text" class="small"></p>
+          <button id="translation-consent-button" class="button" type="button">この内容で翻訳する</button>
+        </div>
         <button id="translation-retry" class="button secondary" type="button" hidden>もう一度翻訳する</button>
         <div id="translation-sign-in" hidden>
           <p class="small">招待されたメールアドレスでログインします。小窓が開くので、メールに届く確認コードを入力してください。一度ログインすると、しばらくは確認コードなしで使えます。</p>

@@ -1,4 +1,6 @@
-# 文脈付きDeepL翻訳
+# 文脈付き翻訳（DeepL／Claude／OpenAI）
+
+翻訳に使うサービスは、管理者が変数 `TRANSLATION_ENGINE`（`deepl`・`anthropic`・`openai`）で選んだ1つだけ。自動では切り替えない。利用量と予算の仕組みは下の「利用量と予算（台帳）」と ARCHITECTURE 7章。以下のDeepLの説明は、DeepLを選んだときのもの。
 
 英語・中国語8例の実API比較で改善を確認。実応答は `research/coaching-translation/deepl-context-2026-11-11.json`。仮の前後文を用いた小規模評価で、精度保証ではない。「具体的に」の重複や「理想」の補足などは残る。
 
@@ -10,7 +12,7 @@
 
 - 誰がログインできるかは、Accessのアプリ（`<このWorkerのホスト>/auth/*` だけを保護）のポリシーで管理する（メールアドレスを1件ずつ追加）。Workerの側には許可一覧を置かない。
 - アプリは翻訳ダイアログの「ログイン」から小窓で `/auth/handoff` を開く。AccessがメールPINでログインさせ、署名したトークン（JWT）を付けて要求を通す。Workerはそれを検証し、アプリ（`ALLOWED_ORIGIN` だけ）へ `postMessage` で渡す。トークンはアプリのメモリだけに持ち、端末に保存しない（ページを開き直すと、もう一度「ログイン」を押す。Accessのセッション中は確認コード不要）。
-- `/translate` は要求ごとに `Authorization: Bearer <トークン>` を検証する：Accessの公開鍵による署名、発行元（`TEAM_DOMAIN`）、対象アプリ（`ACCESS_AUD`）、期限、利用者のトークンであること（サービストークンは不可）、`BLOCKED_EMAILS` に入っていないこと。通らなければ401／403で、DeepLは呼ばない。IPごとの回数制限も、ログインの確認の後に行う（未ログインの要求で他の人の枠を使い切れない）。
+- `/v2/translate` は要求ごとに `Authorization: Bearer <トークン>` を検証する：Accessの公開鍵による署名、発行元（`TEAM_DOMAIN`）、対象アプリ（`ACCESS_AUD`）、期限、利用者のトークンであること（サービストークンは不可）、`BLOCKED_EMAILS` に入っていないこと。通らなければ401／403で、DeepLは呼ばない。IPごとの回数制限も、ログインの確認の後に行う（未ログインの要求で他の人の枠を使い切れない）。
 - 変数：`TEAM_DOMAIN`（例 `https://<チーム名>.cloudflareaccess.com`、末尾の `/` なし）、`ACCESS_AUD`（Accessのアプリの「Application Audience (AUD) Tag」、64文字）。どちらかが空・不正なら503で、翻訳しない。`BLOCKED_EMAILS`（カンマ区切り、任意）：すぐに止めたい人。Accessのポリシーから外しても、その人のセッション（最長7日の予定）が切れるまではトークンが有効なため、急ぐときはここに書く。
 - 公開鍵の取得に失敗したときは503（60秒は取り直さない）。
 
@@ -21,12 +23,14 @@
 1. Workers FreeのCloudflareアカウントで、このディレクトリの `wrangler.jsonc` を使い `npx wrangler deploy`。初期状態は `ENABLED=false`。
 2. Cloudflareの当該Workerの設定で、シークレット `DEEPL_API_KEY` にDeepLキーを登録する。開発環境のHTTPシークレットは自動ではWorkerへ移らない。キーをGitHub・ブラウザ資産・チャットへ記載しない。
 3. レート制限バインディング `TRANSLATION_RATE` が10要求/60秒で配置されていることを確認。これはIP・Cloudflare拠点単位であり、認証やアカウント全体の課金制限ではない。CORSも認証ではない。DeepL側の無料契約の上限が総消費の上限となる。無料クレジット後に有料へ自動移行する契約では有効化しない。
-4. Accessで、このWorkerの `/auth/*` だけを保護するself-hostedアプリを作り（ログイン方法はワンタイムPIN、ポリシーで利用者のメールを許可、セッション7日）、その「Application Audience (AUD) Tag」を控える。Worker全体をAccessで保護する設定（Protect this Worker behind Access）は使わない（`/translate` に届かなくなる）。
+4. Accessで、このWorkerの `/auth/*` だけを保護するself-hostedアプリを作り（ログイン方法はワンタイムPIN、ポリシーで利用者のメールを許可、セッション7日）、その「Application Audience (AUD) Tag」を控える。Worker全体をAccessで保護する設定（Protect this Worker behind Access）は使わない（`/v2/translate` に届かなくなる）。
 5. 変数 `TEAM_DOMAIN`・`ACCESS_AUD` を設定する（どちらかが空なら503で翻訳しない）。`BLOCKED_EMAILS` は空のまま。
-6. `ENABLED=true` に変更し、未ログインの `/translate` が401になること、アプリでログインして翻訳できること、上限時の停止を確認する。
-7. ルートの `translation-config.js` の `CONTEXT_TRANSLATION_URL` に正確なWorkerのHTTPS URL（末尾 `/translate`）を設定。`index.html` のCSP `connect-src` にそのホストだけを追加する。`npm run bump-shell` と翻訳・リリーステストの後にアプリを公開する。
+6. 下の「利用量と予算（台帳）」の配置の1〜3（台帳・定期実行・変数）を済ませてから、`ENABLED=true` に変更し、未ログインの `/v2/translate` が401になること、アプリでログインして翻訳できること、上限時の停止を確認する。
+7. ルートの `translation-config.js` の `CONTEXT_TRANSLATION_URL` に正確なWorkerのHTTPS URL（末尾 `/v2/translate`）を設定。`index.html` のCSP `connect-src` にそのホストだけを追加する。`npm run bump-shell` と翻訳・リリーステストの後にアプリを公開する。
 
-### 今回の更新（ログインなしで動いている今のWorkerに、ログインを入れる）
+### 過去の更新（2026-12-20に完了）：ログインなしで動いていたWorkerに、ログインを入れる
+
+この節は記録として残す。当時の入口は `/translate`。今の版では `/translate` は404で、確認は下の「利用量と予算（台帳）」の配置の手順で行う。
 
 古いアプリにはログインの機能がなく、新しいアプリは古いWorkerではログインできない。上の手順6・7の順では確かめられないため、次の順にする（VALIDATION.mdの「切り替えの順序」と同じ）。
 
@@ -61,3 +65,35 @@ Workerは `https://coaching-l-translation.hitch1126.workers.dev/translate` で�
 Workersのfetchはredirect:errorを受け付けないため、redirect:manualで3xxをエラーとして扱い、キーを別ホストへ転送しない。公開エラーは固定コードとHTTPステータスのみで、APIの本文・秘密値を含めない。前後の空白を除去してキーを使う。
 
 Nodeのサーバー検証と、PC・Android想定のChromiumで翻訳・オフライン再表示・更新ファイルの整合性を検証。ブラウザテストのAPI応答はモック、公開Workerの実接続はcurlで別途確認。Safari・Android実機は今回未確認。wrangler設定のENABLED=falseは、再配置時に明示的な有効化を要求するための既定値。
+
+## 利用量と予算（台帳）【実装済み・本番未配置】
+
+設計は ARCHITECTURE 7章（PR #39で承認）。このWorkerの版から、翻訳の入口は `POST /v2/translate` だけで、古い `/translate` は404。
+
+- **台帳**：D1のデータベースをバインディング `LEDGER` でつなぐ。表とトリガーは、Workerが最初の要求（と定期実行）で作る（`worker.js` の `SCHEMA`）。管理者がSQLを貼る必要はない。つながっていない・読み書きできないときは、DeepLも含めて翻訳しない（503）。
+- **上限**：変数 `DAILY_LIMIT_PER_USER`（1人1日の回数、50）、`MONTHLY_BUDGET_MICRO_USD`（月の予算、100万分の1米ドル単位、1,500,000＝1.5米ドル）。日と月は日本時間。DeepLも回数を数える（費用は0）。
+- **送信先の確認**：アプリは利用者が承認したサービス名と、翻訳ごとの要求ID（UUID v7）を送る。`TRANSLATION_ENGINE` と違えば409で、送らない（拒否として記録し、回数には数えない）。同じIDの2回目は409で、最初の明細の `repeats` に数える。IDの時刻が10分以上ずれていれば400。
+- **有料のサービス**：送る前に最大の費用を予約し、応答のトークン数で精算する。有料の要求は全体で同時に1件まで（2件目は「混み合っています」）。上流の通信は12秒で中止し、結果は「不明」（回数と最大の費用に数えたまま）。実額が予約を超えたとき、台帳が使えなかったとき、有料の要求が60秒を過ぎても処理中のまま（Workerが途中で止まった、結果を書けなかった）のときは、台帳の表 `flags` に `paid_stop` が付き、有料の送信が止まる（DeepLは止まらない）。再開の手順（管理者）。実際の費用を台帳に入れてから再開する（入れずに再開すると、台帳には予約額しか残らず、予算を超えていても有料の要求が通る。PR #40のCodexのレビューで確認）：
+  1. 提供会社の管理画面で、実際の使用量（金額）を確かめる。
+  2. 台帳の `requests` で、状態が `pending`・`unknown` の有料の行と照らし合わせる。
+  3. 実額が分かった行は、1行ずつその金額で精算する：`UPDATE requests SET state = 'settled', actual = <実額（100万分の1米ドル、切り上げ）> WHERE user_id = '<利用者>' AND request_id = '<要求ID>' AND paid = 1 AND state IN ('pending', 'unknown') RETURNING user_id, request_id`。表は利用者と要求IDの組で1行が決まるため、両方を指定する（要求IDだけでは、別の利用者の行まで変わり得る。PR #40のCodexのレビュー）。返ってきた行がちょうど1行であることを確かめてから次へ進む（0行や2行以上なら、条件を見直す）。月の集計（`months`・`user_months`）はトリガーが実額に直す（予約より多ければ止める印も付く）。
+  4. `months` の今月の `cost` が、提供会社の今月の使用量（このアプリのキーの分）以上になっていることを確かめる。
+  5. 有料の要求に `pending`・`unknown` の行が1件でも残っている間は、**再開しない**（`paid_stop` を消さない）。すべての行を実額で精算し、手順4の月の合計を確かめてから再開する。
+  6. 安全を確かめてから、表 `flags` の `paid_stop` の行を消す。処理中（`pending`）の有料の行が残っていると、次の有料の要求でまた印が付く。
+  7. 有料の翻訳が1回正常にでき、`requests` に精算済みの行が増えることを確かめる。
+- **記録**：表 `requests`（明細）に、日時・利用者（Accessの `iss|sub`）・サービス・モデル・文字数・トークン数・予約額・実額・状態・決まったコード・要求ID。本文・メールアドレス・キー・トークンは入れない。集計は `user_days`・`user_months`・`months`。
+- **定期実行**（Cron Triggers、毎日1回）：60秒を過ぎた処理中の要求を「不明」にし（有料なら止める印も付ける）、明細と日別の集計は30日、月別の集計は13か月を過ぎたら消す。有料の処理中・不明の明細と、その月の集計は残す。行の数によらず、決まった数の文で行う（D1の無料プランの1回の実行の上限、問い合わせ50回に収まる）。
+- **Claude**：Claude Haiku 5.5（`claude-haiku-5-5`）。考える処理（thinking）は無効、effortは低、最大出力2,048トークン。キーはシークレット `ANTHROPIC_API_KEY`。
+- **OpenAI**：最も安い現行モデルと料金を確かめていないため、モデルを空にしてある。選んでも503。
+
+### 配置（管理者が、承認のうえで行う）
+
+1. D1のデータベースを作り（例 `coaching-l-translation-ledger`）、Workerの設定でバインディング `LEDGER` としてつなぐ。
+2. Workerの設定で定期実行（Cron Triggers）を毎日1回にする（例 `10 18 * * *`＝日本時間3時10分。時刻はUTCで指定）。
+3. 変数 `TRANSLATION_ENGINE=deepl`、`DAILY_LIMIT_PER_USER=50`、`MONTHLY_BUDGET_MICRO_USD=1500000` を設定する。
+4. PRの最終版の `worker.js` を貼って配置する。この時点で古いアプリ（`/translate`）からの翻訳は止まる。
+5. 許可されたOrigin（`Origin: https://tools.coaching-l.net`）を付けたPOSTで、認証なしの `/v2/translate` が401、`/translate` が404になることを確かめる（翻訳文は送らない。Originがないと、どちらも403になり確かめられない）。
+6. すぐに管理者がGitHubでアプリのPRを手動マージする（AIはマージしない）。
+7. アプリが新しい版になった後、ログイン→送信先の確認→翻訳ができること、台帳の `requests` に1行増えることを確かめる。
+
+有料のAI（Claude・OpenAI）は、この後、管理者の承認のうえで、専用のキー・前払い・提供会社の側の上限を用意し、実例で予約の上限の内側に収まることを確かめてから切り替える（ARCHITECTURE 9章）。
