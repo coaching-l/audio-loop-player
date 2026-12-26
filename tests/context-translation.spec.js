@@ -151,7 +151,7 @@ test("a sign-in the Worker no longer accepts asks to sign in again; a blocked us
   expect(answers).toEqual([]);
   await page.locator("#translation-consent-button").click();
   // The Worker answers 401 (say, the session ended): sign in again, no retry button.
-  await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。");
+  await expect(page.locator("#translation-status")).toHaveText("翻訳を使うにはログインが必要です。（エラーコード：401）");
   await expect(page.locator("#translation-sign-in")).toBeVisible();
   expect(answers).toEqual([401]);
   // A blocked user: told plainly, with the retry button (not another sign-in).
@@ -322,9 +322,9 @@ test("limits, a changed service and an unknown result are explained; nothing is 
     "混み合っています。もう一度お試しください。",
     "翻訳を一時停止しています。しばらくしてからお試しください。",
     "翻訳サービスが変更されました。「新しいバージョンに更新する」が表示されたら、更新してください。",
-    "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。",
+    "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。（エラーコード：502 result_unknown）",
     // An answer from a service the user did not approve is not shown (and may have been counted).
-    "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。",
+    "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。（エラーコード：200）",
   ]) {
     await expect(status).toHaveText(message);
     await expect(retry).toBeVisible();
@@ -392,12 +392,12 @@ test("a translation whose result never came back is not sent again by reopening 
   await openTranslation(page);
   await page.locator("#translation-consent-button").click();
   const status = page.locator("#translation-status");
-  await expect(status).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。");
+  await expect(status).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。（エラーコード：502 result_unknown）");
   // Closed and opened again (Codex's PR #40 review, M4): told again, nothing sent.
   await page.locator("#translation-close").click();
   await page.locator(".sentence").nth(1).click();
   await page.locator("#transcript-translate").click();
-  await expect(status).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。");
+  await expect(status).toHaveText("翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。（エラーコード：502 result_unknown）");
   await expect(page.locator("#translation-retry")).toBeVisible();
   await page.waitForTimeout(300);
   expect(ids).toHaveLength(1);
@@ -485,23 +485,23 @@ test("a gateway timeout or an unreadable answer counts as unknown; a failed retr
   // Three contexts of the same sentence: en/coaching, en/general, zh-CN/general.
   await openTranslation(page);
   await page.locator("#translation-consent-button").click();
-  await expect(status).toHaveText(UNKNOWN);
+  await expect(status).toHaveText(`${UNKNOWN}（エラーコード：504）`);
   await page.locator("#translation-domain").selectOption("general");
   await expect.poll(() => sent.length).toBe(2);
-  await expect(status).toHaveText(UNKNOWN);
+  await expect(status).toHaveText(`${UNKNOWN}（エラーコード：200）`);
   await page.locator("#translation-language").selectOption("zh-CN");
   await expect.poll(() => sent.length).toBe(3);
-  await expect(status).toHaveText(UNKNOWN);
+  await expect(status).toHaveText(`${UNKNOWN}（エラーコード：200）`);
   expect(sent).toEqual(["en/coaching", "en/general", "zh-CN/general"]);
   // Opened again and walked through all three: told each time, nothing sent.
   const walk = async () => {
     await page.locator("#translation-close").click();
     await page.locator(".sentence").nth(1).click();
     await page.locator("#transcript-translate").click();
-    for (const [language, domain] of [["en", "coaching"], ["en", "general"], ["zh-CN", "general"]]) {
+    for (const [language, domain, code] of [["en", "coaching", 504], ["en", "general", 200], ["zh-CN", "general", 200]]) {
       await page.locator("#translation-language").selectOption(language);
       await page.locator("#translation-domain").selectOption(domain);
-      await expect(status).toHaveText(UNKNOWN);
+      await expect(status).toHaveText(`${UNKNOWN}（エラーコード：${code}）`);
     }
     await page.waitForTimeout(200);
   };
@@ -541,16 +541,16 @@ test("a service that answered without a translation is not sent again by reopeni
   await expect(page.locator("#translation-retry")).toBeVisible();
   await page.locator("#translation-domain").selectOption("general");
   await expect.poll(() => sent.length).toBe(2);
-  await expect(status).toHaveText(UNKNOWN);
+  await expect(status).toHaveText(`${UNKNOWN}（エラーコード：504 unavailable）`);
   await page.locator("#translation-language").selectOption("zh-CN");
   await expect.poll(() => sent.length).toBe(3);
-  await expect(status).toHaveText(UNKNOWN);
+  await expect(status).toHaveText(`${UNKNOWN}（エラーコード：504 busy）`);
   // Closed and opened again: each is told again, nothing is sent.
   const reopen = async () => {
     await page.locator("#translation-close").click();
     await page.locator(".sentence").nth(1).click();
     await page.locator("#transcript-translate").click();
-    for (const [language, domain, text] of [["en", "coaching", NO_TRANSLATION], ["en", "general", UNKNOWN], ["zh-CN", "general", UNKNOWN]]) {
+    for (const [language, domain, text] of [["en", "coaching", NO_TRANSLATION], ["en", "general", `${UNKNOWN}（エラーコード：504 unavailable）`], ["zh-CN", "general", `${UNKNOWN}（エラーコード：504 busy）`]]) {
       await page.locator("#translation-language").selectOption(language);
       await page.locator("#translation-domain").selectOption(domain);
       await expect(status).toHaveText(text);
@@ -594,14 +594,61 @@ test("a code of the wrong type counts as unknown; a stopped Worker says it is pa
   const status = page.locator("#translation-status");
   await openTranslation(page);
   await page.locator("#translation-consent-button").click();
-  await expect(status).toHaveText(UNKNOWN);
+  await expect(status).toHaveText(`${UNKNOWN}（エラーコード：503）`);
   await page.locator("#translation-close").click();
   await page.locator(".sentence").nth(1).click();
   await page.locator("#transcript-translate").click();
-  await expect(status).toHaveText(UNKNOWN);
+  await expect(status).toHaveText(`${UNKNOWN}（エラーコード：503）`);
   await page.waitForTimeout(200);
   expect(sent).toEqual(["coaching"]);
   await page.locator("#translation-domain").selectOption("general");
   await expect(status).toHaveText("翻訳を一時停止しています。しばらくしてからお試しください。");
   expect(sent).toEqual(["coaching", "general"]);
+});
+
+test("a message several causes share ends with a short code that tells them apart", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  // The app gives up after 15 seconds; here, at once when the test asks for it.
+  await page.addInitScript(() => {
+    const set = window.setTimeout;
+    window.setTimeout = (run, delay, ...rest) => set(run, delay === 15000 && window.giveUpSoon ? 200 : delay, ...rest);
+  });
+  const CONNECT = "翻訳サービスに接続できません。時間をおいてからお試しください。";
+  const LIMIT = "翻訳の利用上限に達しました。保存済みの訳は引き続き確認できます。";
+  const UNKNOWN = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
+  const cases = [
+    [{ status: 404, json: {} }, `${CONNECT}（エラーコード：404）`],
+    [{ status: 503, json: { error: "unavailable" } }, `${CONNECT}（エラーコード：503 unavailable）`],
+    // The number at the end is the translation service's own: its key, or its trouble.
+    [{ status: 502, json: { error: "upstream_rejected", status: 403 } }, `${CONNECT}（エラーコード：502 upstream_rejected 403）`],
+    [{ status: 502, json: { error: "upstream_rejected", status: 500 } }, `${CONNECT}（エラーコード：502 upstream_rejected 500）`],
+    [{ status: 502, json: { error: "upstream_rejected", status: "<b>403</b>" } }, `${CONNECT}（エラーコード：502 upstream_rejected）`],
+    [{ status: 429, json: {} }, `${LIMIT}（エラーコード：429）`],
+    [{ status: 456, json: {} }, `${LIMIT}（エラーコード：456）`],
+    // Text that is not a plain code is never shown, whoever answered.
+    [{ status: 503, json: { error: "Key abc-123 <b>failed</b>" } }, `${UNKNOWN}（エラーコード：503）`],
+    ["abort", `${UNKNOWN}（エラーコード：network）`],
+    ["silent", `${UNKNOWN}（エラーコード：timeout）`],
+    // One cause, already said in the message: no code.
+    [{ status: 503, json: { error: "paused" } }, "翻訳を一時停止しています。しばらくしてからお試しください。"],
+  ];
+  let sent = 0;
+  await page.route(`**${TEST_PATH}`, route => {
+    const answer = cases[sent++]?.[0] ?? { json: { provider: "deepl-context-v1", translation: "訳" } };
+    if (answer === "abort") return route.abort();
+    if (answer !== "silent") return route.fulfill(answer);
+  });
+  await openTranslation(page);
+  const status = page.locator("#translation-status");
+  for (const [index, [answer, message]] of cases.entries()) {
+    await page.evaluate((soon) => { window.giveUpSoon = soon; }, answer === "silent");
+    await page.locator(index ? "#translation-retry" : "#translation-consent-button").click();
+    await expect.poll(() => sent).toBe(index + 1);
+    await expect(status).toHaveText(message);
+  }
+  // A translation that arrives leaves no code behind.
+  await page.locator("#translation-retry").click();
+  await expect(page.locator("#translation-result")).toHaveText("訳");
+  await expect(status).toHaveText("この端末に日本語訳を保存しました。（翻訳：DeepL）");
 });

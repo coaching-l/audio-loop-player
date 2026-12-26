@@ -24,6 +24,20 @@ export const RESULT_UNKNOWN_MESSAGE = "翻訳の結果を受け取れません�
 export const NO_TRANSLATION = "no_translation";
 export const NO_TRANSLATION_MESSAGE = "翻訳サービスは応答しましたが、日本語訳を取得できませんでした（1回として数えられています）。もう一度翻訳すると、もう1回数えられ、費用がかかる場合があります。";
 
+// Some messages are shared by several causes. Those errors also carry a short code, shown
+// after the message, so the cause can be told apart without the browser's developer tools:
+// the answer's status number and the Worker's own code, or "timeout" / "network" when there
+// was no answer to read. No other text from the answer is ever shown.
+const coded = (message, detail) => Object.assign(new Error(message), { detail });
+export const withCode = (message, error) => error?.detail ? `${message}（エラーコード：${error.detail}）` : message;
+function errorCode(status, code, body) {
+  const parts = [status];
+  if (typeof code === "string" && /^[a-z_]{1,40}$/.test(code)) parts.push(code);
+  // The translation service's own status number: 403 (the key) or 500 (its trouble), say.
+  if (code === "upstream_rejected" && Number.isInteger(body.status) && body.status >= 100 && body.status <= 599) parts.push(body.status);
+  return parts.join(" ");
+}
+
 // A new ID for each translation the user starts (UUID v7: the time comes first). The Worker
 // takes each ID once, so the same request is never carried out twice.
 export function newRequestId(now = Date.now()) {
@@ -48,13 +62,14 @@ export async function translateContext(auth, path, source, language, context, si
   const timer = setTimeout(abort, 15000);
   try {
     const response = await auth.call(path, { source, language, ...context, engine, requestId }, { signal: controller.signal });
-    if (response.status === 401) throw new Error(SIGN_IN_REQUIRED);
+    if (response.status === 401) throw coded(SIGN_IN_REQUIRED, "401");
     const body = response.ok ? null : await response.json().catch(() => ({}));
     // A code that is not a string (a list, an object) is no code the Worker sends: unknown.
     const code = typeof body?.error === "string" ? body.error : body?.error === undefined ? undefined : null;
     // A code is trusted only with the status the Worker sends it with: the same code under
     // another status (say, a gateway's 504) may hide a request carried out (Codex's PR #40 review).
     const answer = `${response.status} ${code}`;
+    const detail = errorCode(response.status, code, body);
     if (answer === "403 not_allowed")
       throw new Error("このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。");
     if (answer === "409 engine_changed")
@@ -70,20 +85,21 @@ export async function translateContext(auth, path, source, language, context, si
     // Refused for sure: by the Worker before sending, or by the free service (DeepL).
     if (["502 upstream_rejected", "503 unavailable", "400 request_id"].includes(answer) ||
       (code === undefined && [400, 403, 404, 413, 415].includes(response.status)))
-      throw new Error("翻訳サービスに接続できません。時間をおいてからお試しください。");
+      throw coded("翻訳サービスに接続できません。時間をおいてからお試しください。", detail);
     if (code === undefined && (response.status === 429 || response.status === 456))
-      throw new Error("翻訳の利用上限に達しました。保存済みの訳は引き続き確認できます。");
+      throw coded("翻訳の利用上限に達しました。保存済みの訳は引き続き確認できます。", detail);
     // Anything else (result_unknown, duplicate, a gateway timeout, an error page, an answer
     // that cannot be read) may have been carried out and counted: result unknown.
-    if (!response.ok) throw new Error(RESULT_UNKNOWN);
+    if (!response.ok) throw coded(RESULT_UNKNOWN, detail);
     const result = await response.json().catch(() => null);
     if (result?.provider !== ENGINES[engine]?.provider || typeof result.translation !== "string" || !result.translation.trim() || result.translation.length > 10000)
-      throw new Error(RESULT_UNKNOWN);
+      throw coded(RESULT_UNKNOWN, detail);
     return { translation: result.translation, provider: result.provider };
   } catch (error) {
     if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
     // Sent, but no answer in time, or the connection broke: it may have been counted.
-    if (controller.signal.aborted || error instanceof TypeError) throw new Error(RESULT_UNKNOWN);
+    if (controller.signal.aborted) throw coded(RESULT_UNKNOWN, "timeout");
+    if (error instanceof TypeError) throw coded(RESULT_UNKNOWN, "network");
     throw error;
   } finally {
     clearTimeout(timer);
