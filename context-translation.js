@@ -27,15 +27,19 @@ export const NO_TRANSLATION_MESSAGE = "翻訳サービスは応答しました�
 // Some messages are shared by several causes. Those errors also carry a short code, shown
 // after the message, so the cause can be told apart without the browser's developer tools:
 // the answer's status number and the Worker's own code, or "timeout" / "network" when there
-// was no answer to read. No other text from the answer is ever shown.
+// was no answer to read. No other text from the answer is ever shown: a code that is not in
+// this list (the ones workers/translation/worker.js answers with) leaves the number alone.
+export const WORKER_CODES = [
+  "not_allowed", "engine_changed", "daily_limit", "budget", "busy", "paused", "unavailable",
+  "request_id", "duplicate", "result_unknown", "upstream_rejected", "upstream_answer",
+];
 const coded = (message, detail) => Object.assign(new Error(message), { detail });
 export const withCode = (message, error) => error?.detail ? `${message}（エラーコード：${error.detail}）` : message;
 function errorCode(status, code, body) {
-  const parts = [status];
-  if (typeof code === "string" && /^[a-z_]{1,40}$/.test(code)) parts.push(code);
+  if (!WORKER_CODES.includes(code)) return `${status}`;
   // The translation service's own status number: 403 (the key) or 500 (its trouble), say.
-  if (code === "upstream_rejected" && Number.isInteger(body.status) && body.status >= 100 && body.status <= 599) parts.push(body.status);
-  return parts.join(" ");
+  const service = status === 502 && code === "upstream_rejected" ? body.status : null;
+  return Number.isInteger(service) && service >= 100 && service <= 599 ? `${status} ${code} ${service}` : `${status} ${code}`;
 }
 
 // A new ID for each translation the user starts (UUID v7: the time comes first). The Worker
@@ -63,13 +67,16 @@ export async function translateContext(auth, path, source, language, context, si
   try {
     const response = await auth.call(path, { source, language, ...context, engine, requestId }, { signal: controller.signal });
     if (response.status === 401) throw coded(SIGN_IN_REQUIRED, "401");
-    const body = response.ok ? null : await response.json().catch(() => ({}));
+    // Null when it cannot be read: not JSON, or (cut) the connection broke on the way.
+    let cut = false;
+    const read = () => response.json().catch((error) => { cut = !(error instanceof SyntaxError); return null; });
+    const body = response.ok ? null : await read();
     // A code that is not a string (a list, an object) is no code the Worker sends: unknown.
     const code = typeof body?.error === "string" ? body.error : body?.error === undefined ? undefined : null;
     // A code is trusted only with the status the Worker sends it with: the same code under
     // another status (say, a gateway's 504) may hide a request carried out (Codex's PR #40 review).
     const answer = `${response.status} ${code}`;
-    const detail = errorCode(response.status, code, body);
+    const detail = () => cut ? "network" : errorCode(response.status, code, body);
     if (answer === "403 not_allowed")
       throw new Error("このメールアドレスでは翻訳を利用できません。管理者にお問い合わせください。");
     if (answer === "409 engine_changed")
@@ -85,15 +92,15 @@ export async function translateContext(auth, path, source, language, context, si
     // Refused for sure: by the Worker before sending, or by the free service (DeepL).
     if (["502 upstream_rejected", "503 unavailable", "400 request_id"].includes(answer) ||
       (code === undefined && [400, 403, 404, 413, 415].includes(response.status)))
-      throw coded("翻訳サービスに接続できません。時間をおいてからお試しください。", detail);
+      throw coded("翻訳サービスに接続できません。時間をおいてからお試しください。", detail());
     if (code === undefined && (response.status === 429 || response.status === 456))
-      throw coded("翻訳の利用上限に達しました。保存済みの訳は引き続き確認できます。", detail);
+      throw coded("翻訳の利用上限に達しました。保存済みの訳は引き続き確認できます。", detail());
     // Anything else (result_unknown, duplicate, a gateway timeout, an error page, an answer
     // that cannot be read) may have been carried out and counted: result unknown.
-    if (!response.ok) throw coded(RESULT_UNKNOWN, detail);
-    const result = await response.json().catch(() => null);
+    if (!response.ok) throw coded(RESULT_UNKNOWN, detail());
+    const result = await read();
     if (result?.provider !== ENGINES[engine]?.provider || typeof result.translation !== "string" || !result.translation.trim() || result.translation.length > 10000)
-      throw coded(RESULT_UNKNOWN, detail);
+      throw coded(RESULT_UNKNOWN, detail());
     return { translation: result.translation, provider: result.provider };
   } catch (error) {
     if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");

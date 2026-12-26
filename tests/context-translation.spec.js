@@ -1,4 +1,8 @@
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
 import { CONTEXT_TRANSLATION_URL } from "../translation-config.js";
+import { WORKER_CODES } from "../context-translation.js";
+import { serveFile } from "../scripts/serve.mjs";
 import { test, expect } from "@playwright/test";
 import { makeWav } from "./fixtures/make-audio.mjs";
 
@@ -233,8 +237,8 @@ test("a sign-in left halfway never translates another sentence and never blocks 
   expect(opened).toHaveLength(4);
 });
 
-async function openTranslation(page) {
-  await page.goto("/");
+async function openTranslation(page, address = "/") {
+  await page.goto(address);
   await page.locator("#file-input").setInputFiles({ name: "context.wav", mimeType: "audio/wav", buffer: makeWav(4) });
   await expect(page.locator("#play")).toBeEnabled();
   await page.locator("#transcript-paste").click();
@@ -626,7 +630,11 @@ test("a message several causes share ends with a short code that tells them apar
     [{ status: 502, json: { error: "upstream_rejected", status: "<b>403</b>" } }, `${CONNECT}（エラーコード：502 upstream_rejected）`],
     [{ status: 429, json: {} }, `${LIMIT}（エラーコード：429）`],
     [{ status: 456, json: {} }, `${LIMIT}（エラーコード：456）`],
-    // Text that is not a plain code is never shown, whoever answered.
+    // That number is the service's own only in the Worker's 502.
+    [{ status: 504, json: { error: "upstream_rejected", status: 403 } }, `${UNKNOWN}（エラーコード：504 upstream_rejected）`],
+    // Only the Worker's own codes are shown, whoever answered (Codex's PR #42 review, M1).
+    [{ status: 503, json: { error: "private_lesson_note" } }, `${UNKNOWN}（エラーコード：503）`],
+    [{ status: 503, json: { error: "w".repeat(40) } }, `${UNKNOWN}（エラーコード：503）`],
     [{ status: 503, json: { error: "Key abc-123 <b>failed</b>" } }, `${UNKNOWN}（エラーコード：503）`],
     ["abort", `${UNKNOWN}（エラーコード：network）`],
     ["silent", `${UNKNOWN}（エラーコード：timeout）`],
@@ -651,4 +659,52 @@ test("a message several causes share ends with a short code that tells them apar
   await page.locator("#translation-retry").click();
   await expect(page.locator("#translation-result")).toHaveText("訳");
   await expect(status).toHaveText("この端末に日本語訳を保存しました。（翻訳：DeepL）");
+});
+
+test("an answer cut off on its way says network, and is judged as before", async ({ page }) => {
+  await testConfig(page);
+  await fakeSignIn(page);
+  // A server that sends the start of an answer and then drops the connection, which a
+  // mocked answer cannot do (Codex's PR #42 review, L1).
+  const statuses = [200, 503, 403];
+  let sent = 0;
+  const server = createServer((req, res) => {
+    if (req.url !== TEST_PATH) return serveFile(req, res);
+    const status = statuses[sent++];
+    if (!status) return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ provider: "deepl-context-v1", translation: "訳" }));
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.write('{ "error": ', () => setTimeout(() => res.destroy(), 100));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    await openTranslation(page, `http://127.0.0.1:${server.address().port}/`);
+    const status = page.locator("#translation-status");
+    const UNKNOWN = "翻訳の結果を受け取れませんでした。もう一度翻訳すると、1回として数えられ、費用がかかる場合があります。";
+    for (const [index, message] of [UNKNOWN, UNKNOWN, "翻訳サービスに接続できません。時間をおいてからお試しください。"].entries()) {
+      await page.locator(index ? "#translation-retry" : "#translation-consent-button").click();
+      await expect.poll(() => sent).toBe(index + 1);
+      await expect(status).toHaveText(`${message}（エラーコード：network）`);
+    }
+    await page.locator("#translation-retry").click();
+    await expect(page.locator("#translation-result")).toHaveText("訳");
+    expect(sent).toBe(4);
+  } finally {
+    await page.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("the codes the app shows are the ones the Worker answers with", async () => {
+  const source = await readFile("workers/translation/worker.js", "utf8");
+  const answered = new Set([
+    ...[...source.matchAll(/reply\(\d+, \{ error: "([a-z_]+)"/g)].map((m) => m[1]),
+    ...[...source.matchAll(/body: \{ error: "([a-z_]+)"/g)].map((m) => m[1]),
+    ...[...source.matchAll(/code = "([a-z_]+)"/g)].map((m) => m[1]),
+    // reply(502, { error: result.error }): a service that answered without a translation.
+    ...[...source.matchAll(/error: "(upstream_answer)"/g)].map((m) => m[1]),
+  ]);
+  // 401 has a message and a button of its own.
+  expect(answered.delete("unauthenticated")).toBe(true);
+  expect([...answered].sort()).toEqual([...WORKER_CODES].sort());
 });
