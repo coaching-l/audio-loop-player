@@ -98,9 +98,9 @@ Nodeのサーバー検証と、PC・Android想定のChromiumで翻訳・オフ�
    - 編集画面のコードが新しくても、Deploy するまで本番では動かない。
 5. 許可されたOrigin（`Origin: https://tools.coaching-l.net`）を付けたPOSTで、認証なしの `/v2/translate` が401、`/translate` が404になることを確かめる（翻訳文は送らない。Originがないと、どちらも403になり確かめられない）。
 6. すぐに管理者がGitHubでアプリのPRを手動マージする（AIはマージしない）。
-7. アプリが新しい版になった後、ログイン→送信先の確認→翻訳ができること、台帳の `requests` に1行増えることを確かめる。D1の Console で次を実行し（読むだけ）、`settled`・`ok` の行があれば正常。
+7. アプリが新しい版になった後、ログイン→送信先の確認→翻訳ができること、台帳の `requests` に1行増えることを確かめる。D1の Console で次を翻訳の前と後に実行し（読むだけ）、いちばん上の時刻が今の翻訳の時刻に変わり、`settled`・`ok` なら正常（時刻を見ないと、前の翻訳の記録と区別できない）。
    ```sql
-   SELECT day, engine, state, result FROM requests ORDER BY created_at DESC LIMIT 5;
+   SELECT datetime(created_at / 1000, 'unixepoch', '+9 hours') AS time_jst, engine, state, result FROM requests ORDER BY created_at DESC LIMIT 5;
    ```
    - 必ず新しい版のアプリで確かめる。翻訳の画面の下に「運営者が選んだサービス。1人1日の回数と…」と出るのが新しい版。古い版は、ページ下の「ご利用にあたって」→「新しいバージョンに更新する」で更新する。
    - まだ訳したことのない文で確かめる（保存済みの訳は、Workerを通らずに表示される）。
@@ -111,9 +111,11 @@ Nodeのサーバー検証と、PC・Android想定のChromiumで翻訳・オフ�
 |---|---|
 | 上のSQLが `no such table: requests` | Workerが台帳まで進めていない。古いコードのまま（4）、バインディングや変数の不足（1・3）、表の作成の失敗 |
 | 古い版のアプリでだけ翻訳できる | 本番のWorkerが古い（4をやり直す） |
-| `requests` の `result` が `upstream_rejected` | DeepLに断られている（キー・契約） |
-| ブラウザの開発ツールの Network で、`translate` の応答が `503`＋`unavailable` | 設定の不足か台帳の障害。`503`＋`paused` は `ENABLED` が `true` でないか、有料の送信が止まっている |
+| `requests` の `result` が `upstream_rejected` | 提供会社（DeepLなど）が成功以外を返した：キー・契約・要求の内容・提供会社の側の一時的な障害など |
+| `requests` の `result` が `upstream_limit` | 提供会社の側の利用制限、クレジットの使い切り |
+| ブラウザの開発ツールの Network で、`/v2/translate` の応答が `503`＋`unavailable` | 設定の不足、ログインの公開鍵の取得の失敗、短時間の回数制限の仕組みの障害、台帳の障害 |
+| 同じく `503`＋`paused` | 管理者が止めている（`ENABLED` が `true` でない）か、有料のAIへの送信が止まっている |
 
-開発ツールの画面を人に送るときは、Response だけにする（Headers にはログインのトークンが入る）。
+開発ツールの情報を人やAIに送るときは、`/v2/translate` が**失敗したときの状態番号とエラーのコードだけ**にする。Headers・Payload・Cookie、ログイン用の `/auth/handoff` の Response（ログインのトークンが入る）、翻訳できたときの Response（教材の訳が入る）は送らない。
 
-有料のAI（Claude・OpenAI）は、この後、管理者の承認のうえで、専用のキー・前払い・提供会社の側の上限を用意し、実例で予約の上限の内側に収まることを確かめてから切り替える（ARCHITECTURE 9章）。
+有料のAI（Claude・OpenAI）は、この後、管理者の承認のうえで、専用のキー・前払い・提供会社の側の上限を用意し、実例で、実際の料金が予約した最大の費用の内側に収まることを確かめてから切り替える（ARCHITECTURE 9章）。
