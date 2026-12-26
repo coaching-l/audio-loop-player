@@ -67,9 +67,14 @@ export async function translateContext(auth, path, source, language, context, si
   try {
     const response = await auth.call(path, { source, language, ...context, engine, requestId }, { signal: controller.signal });
     if (response.status === 401) throw coded(SIGN_IN_REQUIRED, "401");
-    // Null when it cannot be read: not JSON, or (cut) the connection broke on the way.
+    // Null when it cannot be read: not JSON, or (cut) the connection broke on the way. Read
+    // as text first: json() fails for both, and Safari's error for bad JSON is of another
+    // kind than Chrome's, so the error alone does not tell them apart.
     let cut = false;
-    const read = () => response.json().catch((error) => { cut = !(error instanceof SyntaxError); return null; });
+    const read = async () => {
+      const text = await response.text().catch(() => { cut = true; return ""; });
+      try { return JSON.parse(text); } catch { return null; }
+    };
     const body = response.ok ? null : await read();
     // A code that is not a string (a list, an object) is no code the Worker sends: unknown.
     const code = typeof body?.error === "string" ? body.error : body?.error === undefined ? undefined : null;
