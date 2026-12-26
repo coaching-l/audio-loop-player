@@ -66,7 +66,7 @@ Workersのfetchはredirect:errorを受け付けないため、redirect:manualで
 
 Nodeのサーバー検証と、PC・Android想定のChromiumで翻訳・オフライン再表示・更新ファイルの整合性を検証。ブラウザテストのAPI応答はモック、公開Workerの実接続はcurlで別途確認。Safari・Android実機は今回未確認。wrangler設定のENABLED=falseは、再配置時に明示的な有効化を要求するための既定値。
 
-## 利用量と予算（台帳）【実装済み・本番未配置】
+## 利用量と予算（台帳）【本番配置済み（2026-12-24）】
 
 設計は ARCHITECTURE 7章（PR #39で承認）。このWorkerの版から、翻訳の入口は `POST /v2/translate` だけで、古い `/translate` は404。
 
@@ -88,12 +88,32 @@ Nodeのサーバー検証と、PC・Android想定のChromiumで翻訳・オフ�
 
 ### 配置（管理者が、承認のうえで行う）
 
-1. D1のデータベースを作り（例 `coaching-l-translation-ledger`）、Workerの設定でバインディング `LEDGER` としてつなぐ。
-2. Workerの設定で定期実行（Cron Triggers）を毎日1回にする（例 `10 18 * * *`＝日本時間3時10分。時刻はUTCで指定）。
-3. 変数 `TRANSLATION_ENGINE=deepl`、`DAILY_LIMIT_PER_USER=50`、`MONTHLY_BUDGET_MICRO_USD=1500000` を設定する。
-4. PRの最終版の `worker.js` を貼って配置する。この時点で古いアプリ（`/translate`）からの翻訳は止まる。
+2026-12-23〜26に、この手順の1〜4・6・7を済ませた（6のマージが先になり、2は12-26。5は行っていない）。やり直すときや、別の環境に置くときも同じ順に行う。**4を済ませる前にアプリのPRをマージしない**（新しいアプリは古いWorkerでは翻訳できない）。
+
+1. D1のデータベースを作り（例 `coaching-l-translation-ledger`。場所は自動のまま、表は作らない）、Workerの Settings → Bindings（Production）で、バインディング `LEDGER` としてつなぐ。
+2. Workerの Settings → Trigger events → Cron triggers で、定期実行を毎日1回にする（「Cron expression」に `10 18 * * *`＝日本時間3時10分。時刻はUTCで指定）。
+3. 変数 `TRANSLATION_ENGINE=deepl`、`DAILY_LIMIT_PER_USER=50`、`MONTHLY_BUDGET_MICRO_USD=1500000` を、種類「Text」で Production に設定する（空白・引用符・カンマを入れない）。
+4. PRの最終版の `worker.js` を、Edit code で**全部入れ替えて** Deploy する。この時点で古いアプリ（`/translate`）からの翻訳は止まる。
+   - 新しいコードかどうかは、編集画面で `LEDGER` を検索して確かめる（古いコードには1つもない）。`/v2/translate` では見分けられない（古いコードにも、DeepLのアドレス `api-free.deepl.com/v2/translate` として入っている）。
+   - 編集画面のコードが新しくても、Deploy するまで本番では動かない。
 5. 許可されたOrigin（`Origin: https://tools.coaching-l.net`）を付けたPOSTで、認証なしの `/v2/translate` が401、`/translate` が404になることを確かめる（翻訳文は送らない。Originがないと、どちらも403になり確かめられない）。
 6. すぐに管理者がGitHubでアプリのPRを手動マージする（AIはマージしない）。
-7. アプリが新しい版になった後、ログイン→送信先の確認→翻訳ができること、台帳の `requests` に1行増えることを確かめる。
+7. アプリが新しい版になった後、ログイン→送信先の確認→翻訳ができること、台帳の `requests` に1行増えることを確かめる。D1の Console で次を実行し（読むだけ）、`settled`・`ok` の行があれば正常。
+   ```sql
+   SELECT day, engine, state, result FROM requests ORDER BY created_at DESC LIMIT 5;
+   ```
+   - 必ず新しい版のアプリで確かめる。翻訳の画面の下に「運営者が選んだサービス。1人1日の回数と…」と出るのが新しい版。古い版は、ページ下の「ご利用にあたって」→「新しいバージョンに更新する」で更新する。
+   - まだ訳したことのない文で確かめる（保存済みの訳は、Workerを通らずに表示される）。
+
+**翻訳できないときの見方**（アプリの案内だけでは原因を区別できないことがある）
+
+| 見えるもの | 考えられる原因 |
+|---|---|
+| 上のSQLが `no such table: requests` | Workerが台帳まで進めていない。古いコードのまま（4）、バインディングや変数の不足（1・3）、表の作成の失敗 |
+| 古い版のアプリでだけ翻訳できる | 本番のWorkerが古い（4をやり直す） |
+| `requests` の `result` が `upstream_rejected` | DeepLに断られている（キー・契約） |
+| ブラウザの開発ツールの Network で、`translate` の応答が `503`＋`unavailable` | 設定の不足か台帳の障害。`503`＋`paused` は `ENABLED` が `true` でないか、有料の送信が止まっている |
+
+開発ツールの画面を人に送るときは、Response だけにする（Headers にはログインのトークンが入る）。
 
 有料のAI（Claude・OpenAI）は、この後、管理者の承認のうえで、専用のキー・前払い・提供会社の側の上限を用意し、実例で予約の上限の内側に収まることを確かめてから切り替える（ARCHITECTURE 9章）。
