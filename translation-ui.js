@@ -1,7 +1,7 @@
 import { CONTEXT_TRANSLATION_URL, CONTEXT_TRANSLATION_ENGINE } from "./translation-config.js";
 import {
   ENGINES, CONTEXT_PROVIDERS, SIGN_IN_REQUIRED, RESULT_UNKNOWN, RESULT_UNKNOWN_MESSAGE, NO_TRANSLATION, NO_TRANSLATION_MESSAGE,
-  providerName, sentenceContext, contextKey, translateContext,
+  providerName, sentenceContext, contextKey, translateContext, withCode,
 } from "./context-translation.js";
 import { createAuthClient } from "./auth-client.js";
 import { translateJapanese, TRANSLATION_PROVIDER } from "./translation.js";
@@ -189,16 +189,17 @@ export function setupTranslation({ context, save }) {
       // Counted without a translation, or perhaps so: held. A definite answer, or not sent at
       // all: nothing new held from this try; one held before stays so until a translation arrives.
       const message = heldMessage(error.message);
-      if (pendingKey && message) held.set(pendingKey, message);
+      const shown = withCode(message || error.message, error);
+      if (pendingKey && message) held.set(pendingKey, shown);
       else if (pendingKey && wasHeld) held.set(pendingKey, wasHeld);
       else if (pendingKey) held.delete(pendingKey);
       if (error.message === SIGN_IN_REQUIRED) {
-        status.textContent = "翻訳を使うにはログインが必要です。";
+        status.textContent = withCode("翻訳を使うにはログインが必要です。", error);
         signInBox.hidden = false;
         return;
       }
       // No automatic resend: the user decides, knowing it may count again.
-      status.textContent = message || error.message;
+      status.textContent = shown;
       retry.hidden = false;
     } finally {
       if (request === controller) request = null;
