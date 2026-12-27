@@ -752,6 +752,10 @@ test("a material opens as 一般; one translated as コーチング before keeps
     [{ translations: [key("coaching", { provider: "openai-context-v1" })] }, "general"],
     [{ translations: [key("coaching", { provider: "other", contextKey: JSON.stringify(["other", "a", "en", "coaching", "", ""]) })] }, "general"],
     [{ translations: [key("coaching", { contextKey: '{"3":"coaching"}' })] }, "general"],
+    // The sentences before and after are part of the key: without them it matches nothing.
+    [{ translations: [key("coaching", { contextKey: JSON.stringify(["deepl-context-v1", "a", "en", "coaching"]) })] }, "general"],
+    [{ translations: [key("coaching", { contextKey: JSON.stringify(["deepl-context-v1", "a", "en", "coaching", null, null]) })] }, "general"],
+    [{ translations: [key("coaching", { contextKey: JSON.stringify(["deepl-context-v1", "a", "en", "coaching", "", "", ""]) })] }, "general"],
     [{ translations: [key("coaching", { provider: "anthropic-context-v1", contextKey: JSON.stringify(["anthropic-context-v1", "a", "en", "coaching", "", ""]) })] }, "coaching"],
     // A broken choice is not used (the list would show nothing).
     [{ translationDomain: "bad" }, "general"], [{ translationDomain: "bad", translations: [key("coaching")] }, "coaching"],

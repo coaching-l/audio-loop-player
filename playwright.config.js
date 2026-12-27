@@ -25,13 +25,11 @@ export default defineConfig({
     baseURL: "http://127.0.0.1:4173",
     headless: true,
   },
-  // The app itself waits longer than Playwright's 5 seconds for audio to load (a second try
-  // after 1.5 seconds, then up to 15), and WebKit in CI has needed more than 5 at times.
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"], ...chromium } },
     { name: "android-chrome", use: { ...devices["Pixel 7"], ...chromium } },
-    { name: "webkit", use: { ...devices["Desktop Safari"] }, expect: { timeout: 15000 } },
-    { name: "iphone-webkit", use: { ...devices["iPhone 13"] }, expect: { timeout: 15000 } },
+    { name: "webkit", use: { ...devices["Desktop Safari"] } },
+    { name: "iphone-webkit", use: { ...devices["iPhone 13"] } },
   ],
   webServer: {
     command: "npm start",

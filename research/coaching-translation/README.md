@@ -24,7 +24,7 @@ node scripts/compare-translations.mjs --live --only haiku --limit 1
 node scripts/compare-translations.mjs --live
 ```
 
-キーは環境変数 `COMPARE_DEEPL_API_KEY`・`COMPARE_ANTHROPIC_API_KEY` から読む。結果はGit管理外の `test-results/compare-translations-*`。例文は `cases.json`（コーチングの8文を、指定あり・なしの両方で）と `general-cases.json`（日常会話・仕事の4文を、指定なしで）。
+キーは環境変数 `COMPARE_DEEPL_API_KEY`・`COMPARE_ANTHROPIC_API_KEY` から読む。結果はGit管理外の `comparison-results/translations-*`（`test-results/` はテストのたびに空になるので使わない）。答えが届くたびに保存する。参考訳はどのサービスにも送らず、人が見比べるために結果のファイルにだけ入れる。読み取れない指定があれば、何も送らずに止まる。費用が分からない、または見積もりを超えたサービスには、それ以上送らない（この道具はWorkerの台帳を通らないので、本番の予算の上限は効かない）。例文は `cases.json`（コーチングの8文を、指定あり・なしの両方で）と `general-cases.json`（日常会話・仕事の4文を、指定なしで）。
 
 ## 評価方法
 
@@ -60,7 +60,7 @@ python scripts/compare-coaching-translations.py --provider deepl --deepl-instruc
 PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -p test_coaching_compare.py -v
 ```
 
-結果はGit管理外の `test-results/coaching-*.json`。要求されたモデル名、日時、プロンプト・評価文のハッシュ、応答、所要時間を保存する。人の確認前は `qualityAssessment: not-reviewed`。模範訳を実モデルの出力として表示しない。APIの例外の本文・認証ヘッダー・キーは保存しない。
+結果はGit管理外の `comparison-results/coaching-*.json`。要求されたモデル名、日時、プロンプト・評価文のハッシュ、応答、所要時間を保存する。人の確認前は `qualityAssessment: not-reviewed`。模範訳を実モデルの出力として表示しない。APIの例外の本文・認証ヘッダー・キーは保存しない。
 
 ## 実比較に必要な設定
 
