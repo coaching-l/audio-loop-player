@@ -757,6 +757,11 @@ test("a material opens as 一般; one translated as コーチング before keeps
     [{ translations: [key("coaching", { contextKey: JSON.stringify(["deepl-context-v1", "a", "en", "coaching", null, null]) })] }, "general"],
     [{ translations: [key("coaching", { contextKey: JSON.stringify(["deepl-context-v1", "a", "en", "coaching", "", "", ""]) })] }, "general"],
     [{ translations: [key("coaching", { provider: "anthropic-context-v1", contextKey: JSON.stringify(["anthropic-context-v1", "a", "en", "coaching", "", ""]) })] }, "coaching"],
+    // Nor does one for a text or a language the app never translates.
+    ...[["", "en"], [null, "en"], [1, "en"], ["a", "xx"], ["a", null]].map(([source, language]) => [
+      { translations: [key("coaching", { source, language, contextKey: JSON.stringify(["deepl-context-v1", source, language, "coaching", "", ""]) })] }, "general",
+    ]),
+    [{ translations: [key("coaching", { language: "zh-CN", contextKey: JSON.stringify(["deepl-context-v1", "a", "zh-CN", "coaching", "", ""]) })] }, "coaching"],
     // A broken choice is not used (the list would show nothing).
     [{ translationDomain: "bad" }, "general"], [{ translationDomain: "bad", translations: [key("coaching")] }, "coaching"],
     // The user's own choice always comes first.

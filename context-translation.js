@@ -26,6 +26,7 @@ export function startDomain({ translationDomain, translations }) {
     try {
       const [provider, source, language, domain, before, after] = JSON.parse(item.contextKey);
       return domain === "coaching" && CONTEXT_PROVIDERS.includes(provider) && provider === item.provider &&
+        ["en", "zh-CN"].includes(language) && typeof source === "string" && source !== "" &&
         source === item.source && language === item.language && typeof before === "string" && typeof after === "string" &&
         item.contextKey === contextKey(source, language, { domain, before, after }, provider) &&
         typeof item.text === "string" && item.text !== "";
