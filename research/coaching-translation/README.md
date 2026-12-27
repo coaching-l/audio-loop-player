@@ -12,6 +12,20 @@
 - DeepLの公式SDK資料にはAPI Freeの月50万文字枠、翻訳対象と別に渡す `context`（文脈文字は課金対象外）、さらに `custom_instructions` がある。日本語もカスタム指示の対象。カスタム指示がFreeのキーで利用できるかと、今回の文での改善は未確認。通常のcontext比較と、カスタム指示を加えた比較を別々に実行できる。
 - Geminiの公式CookbookはアカウントとAPIキーを必要とする。今回、現行モデルごとの無料条件を確認できていないため、無料候補として確定せず、比較の実装には含めていない。
 
+## 今の比較の道具（2026-12-27から）
+
+DeepLとClaude（Haiku・Sonnet）の比較には `scripts/compare-translations.mjs` を使う。Workerと同じ頼み方で、訳・秒数・費用を表にする。下の「実行」のPythonの道具は、11月の比較の記録として残す。
+
+```sh
+# 通信なし。送る内容と、費用の上限の見積もりを表示する。
+node scripts/compare-translations.mjs
+# 実際に送る（費用がかかる。管理者の承認の後だけ）。まず1件だけ試す。
+node scripts/compare-translations.mjs --live --only haiku --limit 1
+node scripts/compare-translations.mjs --live
+```
+
+キーは環境変数 `COMPARE_DEEPL_API_KEY`・`COMPARE_ANTHROPIC_API_KEY` から読む。結果はGit管理外の `test-results/compare-translations-*`。例文は `cases.json`（コーチングの8文を、指定あり・なしの両方で）と `general-cases.json`（日常会話・仕事の4文を、指定なしで）。
+
 ## 評価方法
 
 `cases.json` は英語4文・中国語4文。利用者の画像にある原文2文を含む。実際の教材全文は受け取っていないため、前後の文は比較用に作成した仮の文脈であり、利用者の教材から抜粋したものではない。

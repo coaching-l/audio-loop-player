@@ -52,3 +52,6 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps webkit
       - run: npx playwright test --project=webkit --project=iphone-webkit
+      # 失敗したときの画面の内容（テスト用の教材だけ）をログに残し、原因を調べられるようにする
+      - if: failure()
+        run: cat test-results/*/error-context.md

@@ -17,10 +17,17 @@ export function contextKey(source, language, context, provider = CONTEXT_PROVIDE
 }
 // The context a material opens with: the one chosen for it, else "general". It used to be
 // "coaching" unless changed, so a material with translations made that way keeps it: they are
-// found again, and not translated (and counted) a second time.
+// found again, and not translated (and counted) a second time. Only translations that can be
+// used again count (the same conditions as in translate(), translation-ui.js).
 export function startDomain({ translationDomain, translations }) {
-  if (translationDomain) return translationDomain;
-  const coaching = (item) => { try { return JSON.parse(item.contextKey)[3] === "coaching"; } catch { return false; } };
+  if (["general", "coaching"].includes(translationDomain)) return translationDomain;
+  const coaching = (item) => {
+    try {
+      const [provider, source, language, domain] = JSON.parse(item.contextKey);
+      return domain === "coaching" && CONTEXT_PROVIDERS.includes(provider) && provider === item.provider &&
+        source === item.source && language === item.language && typeof item.text === "string" && item.text !== "";
+    } catch { return false; }
+  };
   return Array.isArray(translations) && translations.some(coaching) ? "coaching" : "general";
 }
 // Thrown when the user must sign in (or sign in again) before translating.
