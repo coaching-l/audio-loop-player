@@ -1,5 +1,7 @@
 node_modules/
 test-results/
+# Answers from paid services, kept apart: Playwright empties test-results/ at each run.
+comparison-results/
 playwright-report/
 
 # Local secrets: never commit. Keep only value-free samples (e.g. .dev.vars.example).

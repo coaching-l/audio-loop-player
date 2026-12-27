@@ -157,7 +157,8 @@ test("first sentence plays and MP3 encoding starts before the rest; cancel disca
   await page.locator("#tts-text").fill("A completed opening sentence. New ending.");
   await page.locator("#tts-make").click();
   await expect(page.locator("#tts-progress")).toBeHidden({ timeout: 25000 });
-  await expect(page.locator("#play")).toBeEnabled();
+  // Longer than usual for the same reason as in transcribe.spec.js (load).
+  await expect(page.locator("#play")).toBeEnabled({ timeout: 15000 });
   await expect(page.locator("#transcript-sentences .sentence")).toHaveText(["A completed opening sentence.", "New ending."]);
 });
 

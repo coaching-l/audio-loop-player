@@ -1,0 +1,46 @@
+[
+  {
+    "id": "en-play-by-ear",
+    "language": "en",
+    "domain": "general",
+    "target": "Let's just play it by ear.",
+    "before": "I'm not sure what time the meeting will finish tonight.",
+    "after": "",
+    "source": "比較用に作成した例文と文脈（日常会話）。",
+    "reference": "その場の様子で決めよう。",
+    "checks": ["予定を決めずに成り行きで決める意味にする", "耳・演奏の意味にしない"]
+  },
+  {
+    "id": "en-circle-back",
+    "language": "en",
+    "domain": "general",
+    "target": "Let's circle back to this next week.",
+    "before": "We don't have the sales numbers yet.",
+    "after": "",
+    "source": "比較用に作成した例文と文脈（仕事）。",
+    "reference": "この件は、来週また話し合いましょう。",
+    "checks": ["後で改めて話し合う意味にする", "円を描いて戻る意味にしない"]
+  },
+  {
+    "id": "zh-have-you-eaten",
+    "language": "zh-CN",
+    "domain": "general",
+    "target": "王阿姨，您吃了吗？",
+    "before": "早上好！今天天气真不错。",
+    "after": "",
+    "source": "比較用に作成した例文と文脈（近所のあいさつ）。",
+    "reference": "王おばさん、ご飯はもう食べましたか？",
+    "checks": ["敬意のある言い方にする", "阿姨を親族と決めつけない"]
+  },
+  {
+    "id": "zh-sharp-tongue",
+    "language": "zh-CN",
+    "domain": "general",
+    "target": "他这个人刀子嘴豆腐心。",
+    "before": "别怕经理，他昨天还帮我改了报告。",
+    "after": "",
+    "source": "比較用に作成した例文と文脈（職場の会話）。",
+    "reference": "あの人は、口は悪いけれど心は優しいんです。",
+    "checks": ["口はきついが心は優しい意味にする", "刀・豆腐と直訳しない"]
+  }
+]

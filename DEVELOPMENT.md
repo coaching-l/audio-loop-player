@@ -150,7 +150,7 @@ npm run test:all         # すべて
 
 `.github/workflows/test.yml` が、PRと `main` への変更ごとにChromium（デスクトップ・Android想定）とWebKit（デスクトップ・iPhone想定）を実行します。
 
-WebKitのジョブは失敗してもPRを止めない設定です。
+WebKitのジョブは失敗してもPRを止めない設定です。失敗したときの画面の内容は、ジョブのログの最後に出ます。CIのWebKitで、音声の読み込みに5秒以上かかったことが2回あり、その2か所（`transcribe.spec.js` の `load` と `tts-speed.spec.js`）だけは再生ボタンを15秒まで待ちます。ほかの場所でも同じことが起きたら、ログの画面の内容で原因を調べてください。
 
 オフラインのテスト（`offline.spec.js`）は、Playwrightの通信遮断（`context.setOffline`）を使わず、**テスト用サーバーを止めて**オフラインにします（`goOffline`。止めたあと、キャッシュ外のファイルが取得できないことを確かめます。オンラインに戻すときは同じアドレスで `reopen`）。Linux版WebKitは通信遮断のあとの読み込みで内部エラー（`WebKit encountered an internal error`）になるためです。この方法なら、Linux版WebKitでも、キャッシュからの起動・再読み込みを確かめられます。新しく**キャッシュからの起動・再読み込み**のテストを書くときは、この方法を使ってください。本物のWhisperのテスト（`transcribe.spec.js`）も、同じ理由で自分用のサーバー（`scripts/serve.mjs` の `serveFile`）を立て、それを止めてオフラインにします（通信遮断では、Linux版WebKitが選んだ音声ファイルを読み直せず `NotReadableError` になったため）。
 

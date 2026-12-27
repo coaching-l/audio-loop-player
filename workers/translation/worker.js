@@ -638,11 +638,11 @@ export async function cleanUp(db, now) {
 
 // Largest possible cost, rounded up. The input is counted as one token per byte of the
 // whole request plus a margin: an assumption, checked on real examples before use.
-function maxCost(engine, body) {
+export function maxCost(engine, body) {
   const bytes = new TextEncoder().encode(body).byteLength;
   return Math.ceil(((bytes + engine.margin) * engine.input + engine.maxOutput * engine.output) / 1e6);
 }
-function actualCost(engine, usage) {
+export function actualCost(engine, usage) {
   return Math.ceil((usage.input * engine.input + usage.output * engine.output) / 1e6);
 }
 
@@ -656,7 +656,7 @@ const INSTRUCTIONS = [
 const plainNumber = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
 const goodText = (value) => typeof value === "string" && value.trim() && value.length <= 10000 ? value : null;
 
-function deeplRequest({ source, language, before, after, domain }, key) {
+export function deeplRequest({ source, language, before, after, domain }, key) {
   const context = `${domain === "coaching" ? "This is a coaching dialogue." : ""}\n${before}\n${after}`;
   return {
     url: "https://api-free.deepl.com/v2/translate",
@@ -671,7 +671,7 @@ function deeplRequest({ source, language, before, after, domain }, key) {
   };
 }
 
-function aiRequest(name, engine, { source, language, before, after, domain }, key) {
+export function aiRequest(name, engine, { source, language, before, after, domain }, key) {
   const input = JSON.stringify({ source_language: language === "en" ? "English" : "Chinese", domain, before, target: source, after });
   if (name === "anthropic") return {
     url: "https://api.anthropic.com/v1/messages",

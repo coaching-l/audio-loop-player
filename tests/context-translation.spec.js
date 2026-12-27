@@ -737,13 +737,28 @@ test("the codes the app shows are the ones the Worker answers with", async () =>
   for (const line of ['// reply(503, { error: "new_reason" })', '/* code = "new_reason" */']) expect(add(line), line).toEqual(now);
 });
 
-test("a material opens as 一般; one translated as コーチング before keeps it, so nothing is paid twice", async ({ page }) => {
-  const key = (domain) => ({ contextKey: JSON.stringify(["deepl-context-v1", "a", "en", domain, "", ""]) });
+test("a material opens as 一般; one translated as コーチング before keeps it, so nothing is paid twice", async ({ page, context }) => {
+  const key = (domain, change = {}) => ({
+    provider: "deepl-context-v1", source: "a", language: "en", text: "訳", contextKey: JSON.stringify(["deepl-context-v1", "a", "en", domain, "", ""]), ...change,
+  });
   for (const [material, start] of [
     [{}, "general"], [{ translations: [] }, "general"], [{ translations: [key("general")] }, "general"],
     [{ translations: [key("general"), key("coaching")] }, "coaching"], [{ translations: "broken" }, "general"],
     // Old MyMemory translations and broken ones have no context to read.
     [{ translations: [null, { source: "a" }, { contextKey: "coaching" }, { contextKey: "null" }] }, "general"],
+    // Only a translation that can be used again counts, whichever service made it.
+    [{ translations: [key("coaching", { text: "" })] }, "general"], [{ translations: [key("coaching", { text: 1 })] }, "general"],
+    [{ translations: [key("coaching", { source: "b" })] }, "general"], [{ translations: [key("coaching", { language: "zh-CN" })] }, "general"],
+    [{ translations: [key("coaching", { provider: "openai-context-v1" })] }, "general"],
+    [{ translations: [key("coaching", { provider: "other", contextKey: JSON.stringify(["other", "a", "en", "coaching", "", ""]) })] }, "general"],
+    [{ translations: [key("coaching", { contextKey: '{"3":"coaching"}' })] }, "general"],
+    // The sentences before and after are part of the key: without them it matches nothing.
+    [{ translations: [key("coaching", { contextKey: JSON.stringify(["deepl-context-v1", "a", "en", "coaching"]) })] }, "general"],
+    [{ translations: [key("coaching", { contextKey: JSON.stringify(["deepl-context-v1", "a", "en", "coaching", null, null]) })] }, "general"],
+    [{ translations: [key("coaching", { contextKey: JSON.stringify(["deepl-context-v1", "a", "en", "coaching", "", "", ""]) })] }, "general"],
+    [{ translations: [key("coaching", { provider: "anthropic-context-v1", contextKey: JSON.stringify(["anthropic-context-v1", "a", "en", "coaching", "", ""]) })] }, "coaching"],
+    // A broken choice is not used (the list would show nothing).
+    [{ translationDomain: "bad" }, "general"], [{ translationDomain: "bad", translations: [key("coaching")] }, "coaching"],
     // The user's own choice always comes first.
     [{ translationDomain: "general", translations: [key("coaching")] }, "general"], [{ translationDomain: "coaching" }, "coaching"],
   ]) expect(startDomain(material), JSON.stringify(material)).toBe(start);
@@ -780,5 +795,22 @@ test("a material opens as 一般; one translated as コーチング before keeps
   await expect(domain).toHaveValue("coaching");
   await expect(status).toHaveText("保存済みの日本語訳（翻訳：DeepL）");
   await expect(page.locator("#translation-result")).toHaveText("前の訳");
+  expect(sent).toEqual(["coaching"]);
+
+  // The user picks 一般 while offline: no new translation takes the place of the コーチング one,
+  // and the choice still comes first when the material is opened again.
+  await context.setOffline(true);
+  await domain.selectOption("general");
+  await expect(status).toContainText("オンライン");
+  await context.setOffline(false);
+  await page.reload();
+  await page.locator("#audio-list .audio-open").first().click();
+  await page.locator(".sentence").nth(1).click();
+  await page.locator("#transcript-translate").click();
+  await expect(domain).toHaveValue("general");
+  expect(sent).toEqual(["coaching"]);
+  // The コーチング translation is still there.
+  await domain.selectOption("coaching");
+  await expect(status).toHaveText("保存済みの日本語訳（翻訳：DeepL）");
   expect(sent).toEqual(["coaching"]);
 });

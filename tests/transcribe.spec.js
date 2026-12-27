@@ -36,7 +36,9 @@ const sentences = (page) => page.locator("#transcript-sentences .sentence");
 
 async function load(page, file = phrasesAudio()) {
   await page.locator("#file-input").setInputFiles(file);
-  await expect(page.locator("#play")).toBeEnabled();
+  // WebKit in CI has once needed more than 5 seconds here. The app itself waits longer: it
+  // tries again after 1.5 seconds, then waits up to 15.
+  await expect(page.locator("#play")).toBeEnabled({ timeout: 15000 });
   await expect(page.locator("#library-status")).not.toContainText("保存中");
 }
 

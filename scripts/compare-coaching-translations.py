@@ -128,7 +128,7 @@ def main():
               "evaluatedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "qualityAssessment": "not-reviewed", "results": []}
     report["deeplCustomInstructions"] = args.provider == "deepl" and args.deepl_instructions
-    directory = ROOT / "test-results"
+    directory = ROOT / "comparison-results"  # Playwright empties test-results at each run
     directory.mkdir(exist_ok=True)
     path = directory / f"coaching-{args.provider}-{time.time_ns()}.json"
     failed = False
