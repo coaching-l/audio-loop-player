@@ -275,7 +275,7 @@ test("a token checked directly reports a reason and no identity on failure", asy
 
 test("cache identity changes with language, adjacent text and domain", () => {
   const c = sentenceContext([{ text: "before" }, { text: "target" }, { text: "after" }], 1);
-  for (const variant of [{ ...c, before: "changed" }, { ...c, after: "changed" }, { ...c, domain: "general" }])
+  for (const variant of [{ ...c, before: "changed" }, { ...c, after: "changed" }, { ...c, domain: "coaching" }])
     expect(contextKey("target", "en", c)).not.toBe(contextKey("target", "en", variant));
   expect(contextKey("target", "en", c)).not.toBe(contextKey("target", "zh-CN", c));
 });

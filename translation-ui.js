@@ -1,7 +1,7 @@
 import { CONTEXT_TRANSLATION_URL, CONTEXT_TRANSLATION_ENGINE } from "./translation-config.js";
 import {
   ENGINES, CONTEXT_PROVIDERS, SIGN_IN_REQUIRED, RESULT_UNKNOWN, RESULT_UNKNOWN_MESSAGE, NO_TRANSLATION, NO_TRANSLATION_MESSAGE,
-  providerName, sentenceContext, contextKey, translateContext, withCode,
+  providerName, sentenceContext, contextKey, startDomain, translateContext, withCode,
 } from "./context-translation.js";
 import { createAuthClient } from "./auth-client.js";
 import { translateJapanese, TRANSLATION_PROVIDER } from "./translation.js";
@@ -212,7 +212,7 @@ export function setupTranslation({ context, save }) {
     cancelRequest();
     cancelSignIn();
     active = { key: now.key, script: now.transcript.text, source: sentence.text, context: sentenceContext(now.transcript.sentences, Number(button.dataset.index)) };
-    domain.value = now.transcript.translationDomain || "coaching";
+    domain.value = startDomain(now.transcript);
     language.value = list.lang === "zh-CN" ? "zh-CN" : "en";
     $("translation-original").textContent = sentence.text;
     if (!dialog.open) dialog.showModal();

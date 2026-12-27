@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { CONTEXT_TRANSLATION_URL } from "../translation-config.js";
-import { WORKER_CODES } from "../context-translation.js";
+import { WORKER_CODES, startDomain } from "../context-translation.js";
 import { serveFile } from "../scripts/serve.mjs";
 import { test, expect } from "@playwright/test";
 import { makeWav } from "./fixtures/make-audio.mjs";
@@ -95,16 +95,16 @@ test("context translation sends adjacent sentences, separates cached contexts an
   await expect(page.locator("#translation-consent")).toBeHidden();
   expect(opened).toHaveLength(1);
   const [{ requestId, ...first }] = requests;
-  expect(first).toEqual({ source: "How does that sit with you?", language: "en", domain: "coaching", before: "A new possibility.", after: "Tell me more.", engine: "deepl" });
+  expect(first).toEqual({ source: "How does that sit with you?", language: "en", domain: "general", before: "A new possibility.", after: "Tell me more.", engine: "deepl" });
   expect(requestId).toMatch(UUID_V7);
   await expect(page.locator("#translation-dialog")).toContainText("Cloudflare");
   await expect(page.locator("#translation-provider-note")).toContainText("DeepL");
   await expect(page.locator("#translation-provider-note")).toContainText("上限");
   // Approved once: the next translation goes straight out, with a new ID.
-  await page.locator("#translation-domain").selectOption("general");
+  await page.locator("#translation-domain").selectOption("coaching");
   await expect.poll(() => requests.length).toBe(2);
   await expect(page.locator("#translation-status")).toHaveText("この端末に日本語訳を保存しました。（翻訳：DeepL）");
-  expect(requests[1].domain).toBe("general");
+  expect(requests[1].domain).toBe("coaching");
   expect(requests[1].requestId).toMatch(UUID_V7);
   expect(requests[1].requestId).not.toBe(requestId);
   await page.locator("#translation-close").click();
@@ -116,7 +116,7 @@ test("context translation sends adjacent sentences, separates cached contexts an
   await page.locator("#transcript-translate").click();
   await expect(page.locator("#translation-status")).toHaveText("保存済みの日本語訳（翻訳：DeepL）");
   expect(requests).toHaveLength(2);
-  await page.locator("#translation-domain").selectOption("coaching");
+  await page.locator("#translation-domain").selectOption("general");
   await expect(page.locator("#translation-status")).toContainText("オンライン");
   expect(requests).toHaveLength(2);
   expect(production).toEqual([]);
@@ -368,10 +368,10 @@ test("an approval the device cannot keep covers one translation only", async ({ 
   await page.locator(".sentence").nth(0).click();
   await page.locator("#transcript-translate").click();
   await expect(page.locator("#translation-status")).toHaveText(CONSENT);
-  expect(sent).toEqual(["coaching"]);
+  expect(sent).toEqual(["general"]);
   await page.locator("#translation-consent-button").click();
-  await expect.poll(() => sent).toEqual(["coaching", "coaching"]);
-  await page.locator("#translation-domain").selectOption("general");
+  await expect.poll(() => sent).toEqual(["general", "general"]);
+  await page.locator("#translation-domain").selectOption("coaching");
   await expect(page.locator("#translation-status")).toHaveText(CONSENT);
   expect(sent).toHaveLength(2);
   // After a reload the user is asked again too.
@@ -486,23 +486,23 @@ test("a gateway timeout or an unreadable answer counts as unknown; a failed retr
     return route.fulfill(answers[sent.length - 1]);
   });
   const status = page.locator("#translation-status");
-  // Three contexts of the same sentence: en/coaching, en/general, zh-CN/general.
+  // Three contexts of the same sentence: en/general, en/coaching, zh-CN/coaching.
   await openTranslation(page);
   await page.locator("#translation-consent-button").click();
   await expect(status).toHaveText(`${UNKNOWN}（エラーコード：504）`);
-  await page.locator("#translation-domain").selectOption("general");
+  await page.locator("#translation-domain").selectOption("coaching");
   await expect.poll(() => sent.length).toBe(2);
   await expect(status).toHaveText(`${UNKNOWN}（エラーコード：200）`);
   await page.locator("#translation-language").selectOption("zh-CN");
   await expect.poll(() => sent.length).toBe(3);
   await expect(status).toHaveText(`${UNKNOWN}（エラーコード：200）`);
-  expect(sent).toEqual(["en/coaching", "en/general", "zh-CN/general"]);
+  expect(sent).toEqual(["en/general", "en/coaching", "zh-CN/coaching"]);
   // Opened again and walked through all three: told each time, nothing sent.
   const walk = async () => {
     await page.locator("#translation-close").click();
     await page.locator(".sentence").nth(1).click();
     await page.locator("#transcript-translate").click();
-    for (const [language, domain, code] of [["en", "coaching", 504], ["en", "general", 200], ["zh-CN", "general", 200]]) {
+    for (const [language, domain, code] of [["en", "general", 504], ["en", "coaching", 200], ["zh-CN", "coaching", 200]]) {
       await page.locator("#translation-language").selectOption(language);
       await page.locator("#translation-domain").selectOption(domain);
       await expect(status).toHaveText(`${UNKNOWN}（エラーコード：${code}）`);
@@ -543,7 +543,7 @@ test("a service that answered without a translation is not sent again by reopeni
   await page.locator("#translation-consent-button").click();
   await expect(status).toHaveText(NO_TRANSLATION);
   await expect(page.locator("#translation-retry")).toBeVisible();
-  await page.locator("#translation-domain").selectOption("general");
+  await page.locator("#translation-domain").selectOption("coaching");
   await expect.poll(() => sent.length).toBe(2);
   await expect(status).toHaveText(`${UNKNOWN}（エラーコード：504 unavailable）`);
   await page.locator("#translation-language").selectOption("zh-CN");
@@ -554,7 +554,7 @@ test("a service that answered without a translation is not sent again by reopeni
     await page.locator("#translation-close").click();
     await page.locator(".sentence").nth(1).click();
     await page.locator("#transcript-translate").click();
-    for (const [language, domain, text] of [["en", "coaching", NO_TRANSLATION], ["en", "general", `${UNKNOWN}（エラーコード：504 unavailable）`], ["zh-CN", "general", `${UNKNOWN}（エラーコード：504 busy）`]]) {
+    for (const [language, domain, text] of [["en", "general", NO_TRANSLATION], ["en", "coaching", `${UNKNOWN}（エラーコード：504 unavailable）`], ["zh-CN", "coaching", `${UNKNOWN}（エラーコード：504 busy）`]]) {
       await page.locator("#translation-language").selectOption(language);
       await page.locator("#translation-domain").selectOption(domain);
       await expect(status).toHaveText(text);
@@ -565,7 +565,7 @@ test("a service that answered without a translation is not sent again by reopeni
   expect(sent).toHaveLength(3);
   // A retry that cannot be sent (offline) keeps the earlier message.
   await page.locator("#translation-language").selectOption("en");
-  await page.locator("#translation-domain").selectOption("coaching");
+  await page.locator("#translation-domain").selectOption("general");
   await expect(status).toHaveText(NO_TRANSLATION);
   await context.setOffline(true);
   await page.locator("#translation-retry").click();
@@ -575,7 +575,7 @@ test("a service that answered without a translation is not sent again by reopeni
   expect(sent).toHaveLength(3);
   // Only the user's retry sends it again, and a translation then clears it.
   await page.locator("#translation-language").selectOption("en");
-  await page.locator("#translation-domain").selectOption("coaching");
+  await page.locator("#translation-domain").selectOption("general");
   await page.locator("#translation-retry").click();
   await expect(page.locator("#translation-result")).toHaveText("訳");
   expect(sent).toHaveLength(4);
@@ -604,10 +604,10 @@ test("a code of the wrong type counts as unknown; a stopped Worker says it is pa
   await page.locator("#transcript-translate").click();
   await expect(status).toHaveText(`${UNKNOWN}（エラーコード：503）`);
   await page.waitForTimeout(200);
-  expect(sent).toEqual(["coaching"]);
-  await page.locator("#translation-domain").selectOption("general");
+  expect(sent).toEqual(["general"]);
+  await page.locator("#translation-domain").selectOption("coaching");
   await expect(status).toHaveText("翻訳を一時停止しています。しばらくしてからお試しください。");
-  expect(sent).toEqual(["coaching", "general"]);
+  expect(sent).toEqual(["general", "coaching"]);
 });
 
 test("a message several causes share ends with a short code that tells them apart", async ({ page }) => {
@@ -735,4 +735,50 @@ test("the codes the app shows are the ones the Worker answers with", async () =>
     'return reply(503, { error: x ? "new_reason" : "busy" });', 'const fail = (reason) => reply(503, { error: reason });',
   ]) expect(add(line).other, line).not.toEqual(other);
   for (const line of ['// reply(503, { error: "new_reason" })', '/* code = "new_reason" */']) expect(add(line), line).toEqual(now);
+});
+
+test("a material opens as 一般; one translated as コーチング before keeps it, so nothing is paid twice", async ({ page }) => {
+  const key = (domain) => ({ contextKey: JSON.stringify(["deepl-context-v1", "a", "en", domain, "", ""]) });
+  for (const [material, start] of [
+    [{}, "general"], [{ translations: [] }, "general"], [{ translations: [key("general")] }, "general"],
+    [{ translations: [key("general"), key("coaching")] }, "coaching"], [{ translations: "broken" }, "general"],
+    // Old MyMemory translations and broken ones have no context to read.
+    [{ translations: [null, { source: "a" }, { contextKey: "coaching" }, { contextKey: "null" }] }, "general"],
+    // The user's own choice always comes first.
+    [{ translationDomain: "general", translations: [key("coaching")] }, "general"], [{ translationDomain: "coaching" }, "coaching"],
+  ]) expect(startDomain(material), JSON.stringify(material)).toBe(start);
+
+  await testConfig(page);
+  await fakeSignIn(page);
+  const sent = [];
+  await page.route(`**${TEST_PATH}`, route => {
+    sent.push(route.request().postDataJSON().domain);
+    return route.fulfill({ json: { provider: "deepl-context-v1", translation: "前の訳" } });
+  });
+  const domain = page.locator("#translation-domain"), status = page.locator("#translation-status");
+  await openTranslation(page);
+  await expect(domain).toHaveValue("general");
+  await domain.selectOption("coaching");
+  await page.locator("#translation-consent-button").click();
+  await expect(page.locator("#translation-result")).toHaveText("前の訳");
+  // As v84 left it: translated as "coaching" without the user having chosen anything.
+  const changed = await page.evaluate(() => {
+    let count = 0;
+    for (const name of Object.keys(localStorage)) {
+      const text = localStorage.getItem(name);
+      if (!text.includes("translationDomain")) continue;
+      localStorage.setItem(name, JSON.stringify(JSON.parse(text), (k, v) => k === "translationDomain" ? undefined : v));
+      count++;
+    }
+    return count;
+  });
+  expect(changed).toBe(1);
+  await page.reload();
+  await page.locator("#audio-list .audio-open").first().click();
+  await page.locator(".sentence").nth(1).click();
+  await page.locator("#transcript-translate").click();
+  await expect(domain).toHaveValue("coaching");
+  await expect(status).toHaveText("保存済みの日本語訳（翻訳：DeepL）");
+  await expect(page.locator("#translation-result")).toHaveText("前の訳");
+  expect(sent).toEqual(["coaching"]);
 });

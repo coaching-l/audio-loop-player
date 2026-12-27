@@ -8,12 +8,20 @@ export const ENGINES = {
 export const CONTEXT_PROVIDER = ENGINES.deepl.provider;
 export const CONTEXT_PROVIDERS = Object.values(ENGINES).map((engine) => engine.provider);
 export const providerName = (provider) => Object.values(ENGINES).find((engine) => engine.provider === provider)?.name || "";
-export function sentenceContext(sentences, index, domain = "coaching") {
+export function sentenceContext(sentences, index, domain = "general") {
   const clip = (text) => [...String(text || "")].slice(0, 1500).join("");
   return { domain, before: clip(sentences[index - 1]?.text), after: clip(sentences[index + 1]?.text) };
 }
 export function contextKey(source, language, context, provider = CONTEXT_PROVIDER) {
   return JSON.stringify([provider, source, language, context.domain, context.before, context.after]);
+}
+// The context a material opens with: the one chosen for it, else "general". It used to be
+// "coaching" unless changed, so a material with translations made that way keeps it: they are
+// found again, and not translated (and counted) a second time.
+export function startDomain({ translationDomain, translations }) {
+  if (translationDomain) return translationDomain;
+  const coaching = (item) => { try { return JSON.parse(item.contextKey)[3] === "coaching"; } catch { return false; } };
+  return Array.isArray(translations) && translations.some(coaching) ? "coaching" : "general";
 }
 // Thrown when the user must sign in (or sign in again) before translating.
 export const SIGN_IN_REQUIRED = "sign_in_required";
