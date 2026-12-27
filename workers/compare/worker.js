@@ -6,9 +6,12 @@
 // DEEPL_API_KEY and ANTHROPIC_API_KEY. A service without its key is left out. The passphrase,
 // the keys and the services' own error texts are never shown, logged or sent back.
 //
-// Only the sentences below can be sent, one request each time (POST /ask). The page sends each
-// sentence to each service once, and stops a service after a failure, or when a cost is unknown
-// or above the estimate. The production Worker's ledger and its budget do not apply here.
+// Only the sentences below can be sent, each to each service once. That is kept here and not
+// in the page, which may be open twice: a request is written down in a small D1 database of
+// its own (binding COMPARE_DB) before it goes out, and goes out only if that worked. After a
+// failure, or a cost that is unknown or above the estimate, nothing more goes to that service
+// until the admin has checked the balance and says so. The production Worker's ledger and its
+// budget do not apply here.
 //
 // It is one file so that it can be pasted. What is sent, how the answer is read and the costs
 // must be the same as in workers/translation/worker.js: tests/compare-worker.spec.js checks it.
@@ -109,6 +112,8 @@ const keyFor = (service, env) => {
 
 // One sentence to one service. Always an answer: { translation } or { error }, the seconds,
 // and for a paid service the tokens and costs, with "stop" when the cost needs checking.
+// Its state: "done", "refused" (the service would not take the request) or "problem".
+const REFUSED = ["400", "401", "402", "403", "404", "413", "429", "456"];
 async function ask(service, text, key) {
   const call = service.request(text, key);
   const start = performance.now();
@@ -129,10 +134,65 @@ async function ask(service, text, key) {
   if (service.paid) {
     const highest = highestCost(service, call.body), cost = usage ? realCost(service, usage) : null;
     Object.assign(answer, { cost, highest, input: usage?.input ?? null, output: usage?.output ?? null, inputLimit: inputLimit(call.body), outputLimit: MAX_OUTPUT });
-    if (cost === null) answer.stop = "費用が不明";
-    else if (cost > highest) answer.stop = "費用が見積もりを超過";
+    if (cost > highest) answer.stop = "費用が見積もりを超過";
+    else if (cost === null && !REFUSED.includes(answer.error)) answer.stop = "費用が不明";
   }
-  return answer;
+  return { state: REFUSED.includes(answer.error) ? "refused" : answer.error || answer.stop ? "problem" : "done", ...answer };
+}
+
+// What was sent, and what came back. "sending" is written before the request goes out, and
+// stays if its Worker stopped halfway. A service with a row that is "sending", "refused" or a
+// "problem" gets nothing more; the admin's go-ahead (resume) makes them "checked", and only
+// takes the refused ones away, to be sent again.
+const TABLE = `CREATE TABLE IF NOT EXISTS compare_answers (
+  service TEXT NOT NULL,
+  item INTEGER NOT NULL,
+  sent_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('sending', 'done', 'refused', 'problem', 'checked')),
+  answer TEXT,
+  PRIMARY KEY (service, item)
+)`;
+const HALTS = "('sending', 'refused', 'problem')";
+const LOST = 60000; // longer than any request takes (TIMEOUT)
+
+async function readAnswers(db) {
+  const { results } = await db.prepare("SELECT service, item, state, answer FROM compare_answers ORDER BY service, item").all();
+  return results.filter(({ service }) => Object.hasOwn(SERVICES, service)).map(({ service, item, state, answer }) => ({
+    ...(answer ? JSON.parse(answer) : {
+      error: state === "sending" ? "送信中か、結果を受け取れませんでした" : "結果を受け取れませんでした",
+      ...(SERVICES[service].paid ? { cost: null, stop: "費用が不明" } : {}),
+    }),
+    service, index: item, state,
+  }));
+}
+
+// One statement, so that two pages cannot both be told to send. Null: go ahead.
+async function claim(db, service, index) {
+  const { results } = await db.prepare(`INSERT INTO compare_answers (service, item, sent_at, state)
+    SELECT ?1, ?2, ?3, 'sending' WHERE NOT EXISTS (
+      SELECT 1 FROM compare_answers WHERE service = ?1 AND (item = ?2 OR state IN ${HALTS})) RETURNING item`)
+    .bind(service, index, Date.now()).all();
+  if (results.length === 1) return null;
+  return (await db.prepare("SELECT 1 AS sent FROM compare_answers WHERE service = ?1 AND item = ?2").bind(service, index).first()) ? "already" : "stopped";
+}
+
+async function askOnce(db, id, index, key) {
+  const { state, ...answer } = await ask(SERVICES[id], CASES[index], key);
+  const row = { ...answer, service: id, index, state };
+  try {
+    const { results } = await db.prepare(`UPDATE compare_answers SET state = ?3, answer = ?4
+      WHERE service = ?1 AND item = ?2 AND state = 'sending' RETURNING item`).bind(id, index, state, JSON.stringify(answer)).all();
+    if (results.length === 1) return row;
+  } catch { /* It stays "sending": the service is stopped. */ }
+  return { ...row, state: "sending", stop: "結果を記録できませんでした" };
+}
+
+async function resume(db, service) {
+  await db.batch([
+    db.prepare("DELETE FROM compare_answers WHERE service = ?1 AND state = 'refused'").bind(service),
+    db.prepare(`UPDATE compare_answers SET state = 'checked' WHERE service = ?1 AND
+      (state = 'problem' OR (state = 'sending' AND sent_at < ?2))`).bind(service, Date.now() - LOST),
+  ]);
 }
 
 async function samePassphrase(given, expected) {
@@ -149,8 +209,17 @@ const COMMON = {
 };
 const reply = (status, body) => Response.json(body, { status, headers: COMMON });
 
+const overview = async (env) => ({
+  cases: CASES.map(({ source, domain, reference }) => ({ source, domain, reference })),
+  services: Object.entries(SERVICES).filter(([, service]) => keyFor(service, env)).map(([id, service]) => ({
+    id, label: service.label, paid: service.paid, highest: CASES.map((item) => highestCost(service, service.request(item, "-").body)),
+  })),
+  missing: Object.values(SERVICES).filter((service) => !keyFor(service, env)).map(({ label, key }) => ({ label, key })),
+  answers: await readAnswers(env.COMPARE_DB),
+});
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
     if (pathname === "/" && request.method === "GET") {
       const nonce = crypto.randomUUID();
@@ -159,26 +228,38 @@ export default {
         "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       } });
     }
-    if (!["/start", "/ask"].includes(pathname)) return reply(404, { error: "not_found" });
+    if (!["/start", "/ask", "/resume"].includes(pathname)) return reply(404, { error: "not_found" });
     if (request.method !== "POST") return reply(405, { error: "method" });
     const passphrase = clean(env.COMPARE_PASSPHRASE);
     if ([...passphrase].length < 20) return reply(503, { error: "passphrase_not_set" });
     let data;
     try { data = JSON.parse(await request.text()); } catch { return reply(400, { error: "request" }); }
     if (!(await samePassphrase(clean(data?.passphrase), passphrase))) return reply(403, { error: "passphrase" });
-    if (pathname === "/start") return reply(200, {
-      cases: CASES.map(({ source, domain, reference }) => ({ source, domain, reference })),
-      services: Object.entries(SERVICES).filter(([, service]) => keyFor(service, env)).map(([id, service]) => ({
-        id, label: service.label, paid: service.paid, highest: CASES.map((item) => highestCost(service, service.request(item, "-").body)),
-      })),
-      missing: Object.values(SERVICES).filter((service) => !keyFor(service, env)).map(({ label, key }) => ({ label, key })),
-    });
-    const service = typeof data.service === "string" && Object.hasOwn(SERVICES, data.service) ? SERVICES[data.service] : null;
-    const item = Number.isInteger(data.index) ? CASES[data.index] : null;
-    if (!service || !item) return reply(400, { error: "request" });
-    const key = keyFor(service, env);
-    if (!key) return reply(503, { error: "key_not_set" });
-    return reply(200, await ask(service, item, key));
+    const db = env.COMPARE_DB;
+    if (!db) return reply(503, { error: "database_not_set" });
+    const id = typeof data.service === "string" && Object.hasOwn(SERVICES, data.service) ? data.service : null;
+    try {
+      if (pathname === "/start") {
+        await db.prepare(TABLE).run();
+        return reply(200, await overview(env));
+      }
+      if (!id) return reply(400, { error: "request" });
+      if (pathname === "/resume") {
+        await resume(db, id);
+        const now = await overview(env);
+        return now.answers.some((a) => a.service === id && a.state === "sending") ? reply(409, { error: "sending" }) : reply(200, now);
+      }
+      if (!Number.isInteger(data.index) || !CASES[data.index]) return reply(400, { error: "request" });
+      const key = keyFor(SERVICES[id], env);
+      if (!key) return reply(503, { error: "key_not_set" });
+      const refused = await claim(db, id, data.index);
+      if (refused) return reply(409, { error: refused });
+      const work = askOnce(db, id, data.index, key);
+      ctx?.waitUntil(work); // The answer is kept even if the page is closed meanwhile.
+      return reply(200, { answer: await work });
+    } catch {
+      return reply(503, { error: "database" });
+    }
   },
 };
 
@@ -222,7 +303,7 @@ textarea { width: 100%; box-sizing: border-box; height: 8em; font-size: 16px; }
   <button id="one" type="button">1文だけ試す</button>
   <button id="all" class="main" type="button">全部比べる</button>
   <button id="copy" type="button">結果をコピー</button>
-  <button id="clear" type="button">結果を消す</button>
+  <div id="stopped"></div>
 </section>
 <p id="status" role="status"></p>
 <textarea id="text" readonly hidden aria-label="結果の文章"></textarea>
@@ -231,35 +312,58 @@ textarea { width: 100%; box-sizing: border-box; height: 8em; font-size: 16px; }
 <script nonce="NONCE">
 "use strict";
 const $ = function (id) { return document.getElementById(id); };
-const STORE = "compare-answers-v1";
-let start = null, running = false, answers = {};
-// Answers are kept on this device as they arrive: they were paid for. Never the passphrase.
-try { answers = JSON.parse(localStorage.getItem(STORE)) || {}; } catch (error) { answers = {}; }
-function save() {
-  try { localStorage.setItem(STORE, JSON.stringify(answers)); return true; } catch (error) { return false; }
-}
+let start = null, running = false, passphrase = "", answers = {};
 const say = function (text) { $("status").textContent = text; };
 const dollars = function (micro) { return "$" + (Math.ceil(micro / 100) / 10000).toFixed(4); };
+// The answers this Worker gives when it does not send. Anything else (a gateway's error, a
+// broken line) says nothing about whether the sentence went out: its text is not shown.
 const MESSAGES = {
-  passphrase: "合言葉が違います。",
-  passphrase_not_set: "Workerに合言葉（COMPARE_PASSPHRASE）が設定されていないか、20文字より短いです。",
-  key_not_set: "Workerにキーが設定されていません。",
+  "403 passphrase": "合言葉が違います。",
+  "503 passphrase_not_set": "Workerに合言葉（COMPARE_PASSPHRASE）が設定されていないか、20文字より短いです。",
+  "503 database_not_set": "Workerにデータベース（COMPARE_DB）がつながっていません。",
+  "503 database": "データベースを使えませんでした。少し待ってから、もう一度試してください。",
+  "503 key_not_set": "Workerにキーが設定されていません。",
+  "409 already": "別の画面で送った文があったため、止めました。もう一度押すと、続きから送ります。",
+  "409 stopped": "別の画面で送信中か、止まっているサービスがあるため、送りませんでした。",
+  "409 sending": "まだ送信中かもしれません。1分ほど待ってから、もう一度押してください。",
 };
-// Refused by this Worker (nothing was sent to a service): throws with "refused".
+const UNEXPECTED = "Workerから正しい応答がありませんでした。通信を確かめて、ページを開き直してください。";
 async function post(path, body) {
-  const response = await fetch(path, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(Object.assign({ passphrase: $("passphrase").value }, body)),
-  });
-  const data = await response.json();
-  if (response.ok) return data;
-  if (typeof data.error !== "string") throw new Error("unknown");
-  throw Object.assign(new Error(MESSAGES[data.error] || "受け付けられませんでした（" + data.error + "）。"), { refused: true });
+  let response, data;
+  try {
+    response = await fetch(path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ passphrase: passphrase }, body)),
+    });
+    data = await response.json();
+  } catch (error) { throw new Error(UNEXPECTED); }
+  if (response.ok && data) return data;
+  const known = response.status + " " + (data && data.error);
+  throw new Error(Object.hasOwn(MESSAGES, known) ? MESSAGES[known] : UNEXPECTED);
 }
+// What has been sent is the Worker's to know: this page, another one or another device may
+// have sent it.
+function take(data) {
+  if (!Array.isArray(data.cases) || !Array.isArray(data.services) || !Array.isArray(data.missing) || !Array.isArray(data.answers)) throw new Error(UNEXPECTED);
+  start = data;
+  answers = {};
+  data.answers.forEach(function (a) { answers[a.service + "/" + a.index] = a; });
+}
+const refresh = async function () { take(await post("/start", {})); };
 const answerOf = function (service, index) { return answers[service.id + "/" + index]; };
+const halted = function (service) {
+  return start.cases.some(function (item, i) { const a = answerOf(service, i); return a && !["done", "checked"].includes(a.state); });
+};
+// An answer that is whole: a "done" one of a paid service has its cost, within the estimate.
+function whole(a, service, index) {
+  if (!a || a.service !== service.id || a.index !== index || !Number.isFinite(a.seconds)) return false;
+  if (a.state !== "done") return ["sending", "refused", "problem"].includes(a.state) && [a.error, a.stop].some(function (text) { return typeof text === "string"; });
+  return typeof a.translation === "string" && a.translation !== "" && !a.stop &&
+    (!service.paid || (Number.isInteger(a.cost) && a.cost >= 0 && a.cost <= service.highest[index]));
+}
 const left = function (count) {
   let requests = 0, highest = 0;
-  for (const service of start.services) for (let i = 0; i < count; i++)
+  for (const service of start.services) for (let i = 0; i < count && !halted(service); i++)
     if (!answerOf(service, i)) { requests++; highest += service.highest[i]; }
   return { requests: requests, highest: highest };
 };
@@ -293,11 +397,20 @@ function draw() {
   const work = left(start.cases.length);
   $("plan").textContent = work.requests
     ? "まだ送っていないもの：" + work.requests + "回（費用の見積もりは最大 " + dollars(work.highest) + "）"
-    : "すべて送りました。";
+    : !start.services.length ? "比べるサービスがありません。Workerにキーを登録してから、ページを開き直してください。"
+    : start.services.some(halted) ? "止まっているサービスのほかは、すべて送りました。" : "すべて送りました。";
   $("one").disabled = running || !left(1).requests;
   $("all").disabled = running || !work.requests;
   const some = Object.keys(answers).length > 0;
-  $("copy").disabled = $("clear").disabled = running || !some;
+  $("copy").disabled = running || !some;
+  $("stopped").replaceChildren();
+  start.services.filter(halted).forEach(function (service) {
+    const line = add($("stopped"), "p", service.label + "は止まっています。下の結果で理由を確かめてください。");
+    const button = add(line, "button", service.label + "を再開する");
+    button.type = "button";
+    button.disabled = running;
+    button.addEventListener("click", function () { resume(service); });
+  });
   $("summary").hidden = !some;
   $("summary").replaceChildren();
   $("results").replaceChildren();
@@ -333,55 +446,53 @@ function markdown() {
       }), [item.reference]);
     })) + "\n";
 }
-// Each sentence goes to each service once. It is written down before it is sent, so a page
-// closed in the middle does not send it again.
+// The Worker decides whether a sentence goes out. Anything unexpected ends the run.
 async function run(count) {
   if (running) return;
   running = true;
-  const stopped = {}, notes = [];
+  let note = "";
   $("text").hidden = true;
+  say("準備中です。");
   draw();
-  outer: for (let index = 0; index < count; index++) for (const service of start.services) {
-    const key = service.id + "/" + index;
-    if (stopped[service.id] || answers[key]) continue;
-    answers[key] = { error: "結果を受け取れませんでした" };
-    if (service.paid) answers[key].stop = "費用が不明";
-    if (!save()) {
-      delete answers[key];
-      notes.push("この端末に結果を保存できないため、送信しませんでした。");
-      break outer;
+  try {
+    await refresh();
+    for (let index = 0; index < count; index++) for (const service of start.services) {
+      if (halted(service) || answerOf(service, index)) continue;
+      say("送信中：" + (index + 1) + "文目 " + service.label);
+      const data = await post("/ask", { service: service.id, index: index });
+      if (!whole(data.answer, service, index)) throw new Error(UNEXPECTED);
+      answers[service.id + "/" + index] = data.answer;
+      draw();
     }
-    say("送信中：" + (index + 1) + "文目 " + service.label);
-    try {
-      answers[key] = await post("/ask", { service: service.id, index: index });
-    } catch (error) {
-      if (error.refused) { delete answers[key]; save(); notes.push(error.message); }
-      // The page lost the Worker, or is being closed: nothing more goes out.
-      else notes.push("通信が切れたため、止めました。");
-      break outer;
-    }
-    if (!save()) { notes.push("結果を保存できません。画面を閉じる前に「結果をコピー」を押してください。"); break outer; }
-    const answer = answers[key];
-    if (answer.error || answer.stop) {
-      stopped[service.id] = true;
-      notes.push(service.label + "は、" + [answer.error && "失敗（" + answer.error + "）", answer.stop].filter(Boolean).join("・") + "のため止めました。");
-      if (service.paid) notes.push("続ける前に、Anthropicの管理画面で残高を確かめてください。");
-    }
-    draw();
+  } catch (error) {
+    note = error.message + "\n";
+    try { await refresh(); } catch (again) { /* The message already says what to do. */ }
   }
   running = false;
   draw();
-  say((notes.length ? notes.join("\n") + "\n" : "") + "終わりました。");
+  say(note + "終わりました。");
+}
+async function resume(service) {
+  if (running || !confirm(service.paid
+    ? "Anthropicの管理画面で、残高が思ったより減っていないことを確かめましたか？再開すると、" + service.label + "へまた送れるようになります。"
+    : service.label + "を再開しますか？")) return;
+  running = true;
+  draw();
+  try { take(await post("/resume", { service: service.id })); say(service.label + "を再開しました。"); } catch (error) { say(error.message); }
+  running = false;
+  draw();
 }
 $("open").addEventListener("click", async function () {
   $("open").disabled = true;
+  passphrase = $("passphrase").value;
   try {
-    start = await post("/start", {});
+    await refresh();
+    $("passphrase").value = "";
     $("enter").hidden = true;
     $("controls").hidden = false;
     say(start.missing.map(function (m) { return m.label + "は、キー（" + m.key + "）が設定されていないため比べません。"; }).join("\n"));
     draw();
-  } catch (error) { say(error.refused ? error.message : "通信できませんでした。"); }
+  } catch (error) { say(error.message); }
   $("open").disabled = false;
 });
 $("one").addEventListener("click", function () { run(1); });
@@ -395,10 +506,6 @@ $("copy").addEventListener("click", async function () {
     $("text").value = text; $("text").hidden = false; $("text").select();
     say("下の文章を選んで、コピーしてください。");
   }
-});
-$("clear").addEventListener("click", function () {
-  if (!confirm("結果を消しますか？もう一度比べると、また費用がかかります。")) return;
-  answers = {}; save(); $("text").hidden = true; say("結果を消しました。"); draw();
 });
 </script>
 </body>
