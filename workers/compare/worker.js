@@ -113,6 +113,12 @@ const keyFor = (service, env) => {
 // One sentence to one service. Always an answer: { translation } or { error }, the seconds,
 // and for a paid service the tokens and costs, with "stop" when the cost needs checking.
 // Its state: "done", "refused" (the service would not take the request) or "problem".
+// The page takes no other words than these, and a service's status number, for what went wrong.
+const ERROR = {
+  timeout: "時間切れ", connection: "通信の失敗", empty: "訳なし",
+  waiting: "送信中か、結果を受け取れませんでした", lost: "結果を受け取れませんでした",
+};
+const STOP = { unknown: "費用が不明", over: "費用が見積もりを超過", unsaved: "結果を記録できませんでした" };
 const REFUSED = ["400", "401", "402", "403", "404", "413", "429", "456"];
 async function ask(service, text, key) {
   const call = service.request(text, key);
@@ -125,25 +131,25 @@ async function ask(service, text, key) {
     else {
       const result = await service.read(response);
       usage = result.usage || null;
-      answer = result.translation ? { translation: result.translation } : { error: "訳なし" };
+      answer = result.translation ? { translation: result.translation } : { error: ERROR.empty };
     }
   } catch {
-    answer = { error: signal.aborted ? "時間切れ" : "通信の失敗" };
+    answer = { error: signal.aborted ? ERROR.timeout : ERROR.connection };
   }
   answer.seconds = Math.round(performance.now() - start) / 1000;
   if (service.paid) {
     const highest = highestCost(service, call.body), cost = usage ? realCost(service, usage) : null;
     Object.assign(answer, { cost, highest, input: usage?.input ?? null, output: usage?.output ?? null, inputLimit: inputLimit(call.body), outputLimit: MAX_OUTPUT });
-    if (cost > highest) answer.stop = "費用が見積もりを超過";
-    else if (cost === null && !REFUSED.includes(answer.error)) answer.stop = "費用が不明";
+    if (cost > highest) answer.stop = STOP.over;
+    else if (cost === null && !REFUSED.includes(answer.error)) answer.stop = STOP.unknown;
   }
   return { state: REFUSED.includes(answer.error) ? "refused" : answer.error || answer.stop ? "problem" : "done", ...answer };
 }
 
 // What was sent, and what came back. "sending" is written before the request goes out, and
 // stays if its Worker stopped halfway. A service with a row that is "sending", "refused" or a
-// "problem" gets nothing more; the admin's go-ahead (resume) makes them "checked", and only
-// takes the refused ones away, to be sent again.
+// "problem" gets nothing more, so there is never more than one such row for a service. The
+// admin's go-ahead (resume) makes it "checked"; a refused one is taken away, to be sent again.
 const TABLE = `CREATE TABLE IF NOT EXISTS compare_answers (
   service TEXT NOT NULL,
   item INTEGER NOT NULL,
@@ -155,44 +161,56 @@ const TABLE = `CREATE TABLE IF NOT EXISTS compare_answers (
 const HALTS = "('sending', 'refused', 'problem')";
 const LOST = 60000; // longer than any request takes (TIMEOUT)
 
+// A database with any other table in it is not this Worker's (the production ledger, say).
+async function isOurs(db) {
+  return !(await db.prepare(`SELECT 1 AS other FROM sqlite_master WHERE type = 'table'
+    AND name <> 'compare_answers' AND substr(name, 1, 7) <> 'sqlite_' AND substr(name, 1, 4) <> '_cf_'`).first());
+}
+
 async function readAnswers(db) {
-  const { results } = await db.prepare("SELECT service, item, state, answer FROM compare_answers ORDER BY service, item").all();
-  return results.filter(({ service }) => Object.hasOwn(SERVICES, service)).map(({ service, item, state, answer }) => ({
+  const { results } = await db.prepare("SELECT service, item, sent_at, state, answer FROM compare_answers ORDER BY service, item").all();
+  return results.filter(({ service }) => Object.hasOwn(SERVICES, service)).map(({ service, item, sent_at, state, answer }) => ({
     ...(answer ? JSON.parse(answer) : {
-      error: state === "sending" ? "送信中か、結果を受け取れませんでした" : "結果を受け取れませんでした",
-      ...(SERVICES[service].paid ? { cost: null, stop: "費用が不明" } : {}),
+      error: state === "sending" ? ERROR.waiting : ERROR.lost,
+      ...(SERVICES[service].paid ? { cost: null, stop: STOP.unknown } : {}),
     }),
-    service, index: item, state,
+    service, index: item, sentAt: sent_at, state,
   }));
 }
 
 // One statement, so that two pages cannot both be told to send. Null: go ahead.
-async function claim(db, service, index) {
+async function claim(db, service, index, sentAt) {
   const { results } = await db.prepare(`INSERT INTO compare_answers (service, item, sent_at, state)
     SELECT ?1, ?2, ?3, 'sending' WHERE NOT EXISTS (
       SELECT 1 FROM compare_answers WHERE service = ?1 AND (item = ?2 OR state IN ${HALTS})) RETURNING item`)
-    .bind(service, index, Date.now()).all();
+    .bind(service, index, sentAt).all();
   if (results.length === 1) return null;
   return (await db.prepare("SELECT 1 AS sent FROM compare_answers WHERE service = ?1 AND item = ?2").bind(service, index).first()) ? "already" : "stopped";
 }
 
-async function askOnce(db, id, index, key) {
+async function askOnce(db, id, index, sentAt, key) {
   const { state, ...answer } = await ask(SERVICES[id], CASES[index], key);
-  const row = { ...answer, service: id, index, state };
+  const row = { ...answer, service: id, index, sentAt, state };
   try {
     const { results } = await db.prepare(`UPDATE compare_answers SET state = ?3, answer = ?4
       WHERE service = ?1 AND item = ?2 AND state = 'sending' RETURNING item`).bind(id, index, state, JSON.stringify(answer)).all();
     if (results.length === 1) return row;
   } catch { /* It stays "sending": the service is stopped. */ }
-  return { ...row, state: "sending", stop: "結果を記録できませんでした" };
+  return { ...row, state: "sending", stop: STOP.unsaved };
 }
 
-async function resume(db, service) {
-  await db.batch([
-    db.prepare("DELETE FROM compare_answers WHERE service = ?1 AND state = 'refused'").bind(service),
-    db.prepare(`UPDATE compare_answers SET state = 'checked' WHERE service = ?1 AND
-      (state = 'problem' OR (state = 'sending' AND sent_at < ?2))`).bind(service, Date.now() - LOST),
-  ]);
+// Only for the row the admin has seen, in the state they saw it: another page may have gone
+// on and met another problem. Null: done.
+async function resume(db, service, { index, sentAt, state }) {
+  if (!Number.isInteger(index) || !Number.isInteger(sentAt) || !["sending", "refused", "problem"].includes(state)) return "changed";
+  const seen = "WHERE service = ?1 AND item = ?2 AND sent_at = ?3 AND state = ?4";
+  const { results } = await (state === "refused"
+    ? db.prepare(`DELETE FROM compare_answers ${seen} RETURNING item`).bind(service, index, sentAt, state)
+    : db.prepare(`UPDATE compare_answers SET state = 'checked' ${seen} AND (state = 'problem' OR sent_at < ?5) RETURNING item`)
+      .bind(service, index, sentAt, state, Date.now() - LOST)).all();
+  if (results.length === 1) return null;
+  const same = await db.prepare(`SELECT 1 AS same FROM compare_answers ${seen}`).bind(service, index, sentAt, state).first();
+  return same ? "sending" : "changed";
 }
 
 async function samePassphrase(given, expected) {
@@ -240,21 +258,21 @@ export default {
     const id = typeof data.service === "string" && Object.hasOwn(SERVICES, data.service) ? data.service : null;
     try {
       if (pathname === "/start") {
+        if (!(await isOurs(db))) return reply(503, { error: "database_in_use" });
         await db.prepare(TABLE).run();
         return reply(200, await overview(env));
       }
       if (!id) return reply(400, { error: "request" });
       if (pathname === "/resume") {
-        await resume(db, id);
-        const now = await overview(env);
-        return now.answers.some((a) => a.service === id && a.state === "sending") ? reply(409, { error: "sending" }) : reply(200, now);
+        const refused = await resume(db, id, data);
+        return refused ? reply(409, { error: refused }) : reply(200, await overview(env));
       }
       if (!Number.isInteger(data.index) || !CASES[data.index]) return reply(400, { error: "request" });
       const key = keyFor(SERVICES[id], env);
       if (!key) return reply(503, { error: "key_not_set" });
-      const refused = await claim(db, id, data.index);
+      const sentAt = Date.now(), refused = await claim(db, id, data.index, sentAt);
       if (refused) return reply(409, { error: refused });
-      const work = askOnce(db, id, data.index, key);
+      const work = askOnce(db, id, data.index, sentAt, key);
       ctx?.waitUntil(work); // The answer is kept even if the page is closed meanwhile.
       return reply(200, { answer: await work });
     } catch {
@@ -321,10 +339,12 @@ const MESSAGES = {
   "403 passphrase": "合言葉が違います。",
   "503 passphrase_not_set": "Workerに合言葉（COMPARE_PASSPHRASE）が設定されていないか、20文字より短いです。",
   "503 database_not_set": "Workerにデータベース（COMPARE_DB）がつながっていません。",
+  "503 database_in_use": "つながっているデータベース（COMPARE_DB）に、ほかの表があります。本番のものを選んでいないか確かめて、比較用に新しく作ったデータベースをつないでください。",
   "503 database": "データベースを使えませんでした。少し待ってから、もう一度試してください。",
   "503 key_not_set": "Workerにキーが設定されていません。",
   "409 already": "別の画面で送った文があったため、止めました。もう一度押すと、続きから送ります。",
   "409 stopped": "別の画面で送信中か、止まっているサービスがあるため、送りませんでした。",
+  "409 changed": "停止の状態が変わっていたため、再開しませんでした。下の最新の結果を確かめてください。",
   "409 sending": "まだ送信中かもしれません。1分ほど待ってから、もう一度押してください。",
 };
 const UNEXPECTED = "Workerから正しい応答がありませんでした。通信を確かめて、ページを開き直してください。";
@@ -344,28 +364,44 @@ async function post(path, body) {
 // What has been sent is the Worker's to know: this page, another one or another device may
 // have sent it.
 function take(data) {
-  if (!Array.isArray(data.cases) || !Array.isArray(data.services) || !Array.isArray(data.missing) || !Array.isArray(data.answers)) throw new Error(UNEXPECTED);
+  if (![data.cases, data.services, data.missing, data.answers].every(Array.isArray)) throw new Error(UNEXPECTED);
+  const next = {};
+  data.answers.forEach(function (a) {
+    const service = data.services.find(function (s) { return a && s.id === a.service; });
+    if (!service) return; // its key is not there now
+    if (!whole(a, service, a.index)) throw new Error(UNEXPECTED);
+    const key = a.service + "/" + a.index, shown = answers[key];
+    // An answer the Worker could not write down is only here: it stays while the page is open.
+    next[key] = shown && shown.stop === UNSAVED && shown.sentAt === a.sentAt && !a.translation ? Object.assign({}, shown, { state: a.state }) : a;
+  });
   start = data;
-  answers = {};
-  data.answers.forEach(function (a) { answers[a.service + "/" + a.index] = a; });
+  answers = next;
 }
 const refresh = async function () { take(await post("/start", {})); };
 const answerOf = function (service, index) { return answers[service.id + "/" + index]; };
-const halted = function (service) {
-  return start.cases.some(function (item, i) { const a = answerOf(service, i); return a && !["done", "checked"].includes(a.state); });
+// The one row that keeps a service from getting more, if there is one.
+const haltOf = function (service) {
+  return start.cases.map(function (item, i) { return answerOf(service, i); }).find(function (a) { return a && !["done", "checked"].includes(a.state); });
 };
-// An answer that is whole: a "done" one of a paid service has its cost, within the estimate.
+// Made by this Worker, and whole: no other words than its own for what went wrong, and a
+// "done" one of a paid service has its cost, within the estimate.
+const ERRORS = ${JSON.stringify(Object.values(ERROR))}, STOPS = ${JSON.stringify(Object.values(STOP))}, UNSAVED = ${JSON.stringify(STOP.unsaved)};
 function whole(a, service, index) {
-  if (!a || a.service !== service.id || a.index !== index || !Number.isFinite(a.seconds)) return false;
-  if (a.state !== "done") return ["sending", "refused", "problem"].includes(a.state) && [a.error, a.stop].some(function (text) { return typeof text === "string"; });
-  return typeof a.translation === "string" && a.translation !== "" && !a.stop &&
-    (!service.paid || (Number.isInteger(a.cost) && a.cost >= 0 && a.cost <= service.highest[index]));
+  if (!a || a.service !== service.id || a.index !== index || !Number.isInteger(index) || !Number.isInteger(a.sentAt)) return false;
+  const text = typeof a.translation === "string" && a.translation !== "";
+  if (a.error !== undefined && !ERRORS.includes(a.error) && !/^[1-5][0-9][0-9]$/.test(a.error)) return false;
+  if (a.stop !== undefined && !STOPS.includes(a.stop)) return false;
+  if (text ? !Number.isFinite(a.seconds) || a.error !== undefined : a.error === undefined) return false;
+  if (service.paid && a.cost !== null && !(Number.isInteger(a.cost) && a.cost >= 0)) return false;
+  if (a.state === "done") return text && a.stop === undefined && (!service.paid || (a.cost !== null && a.cost <= service.highest[index]));
+  return ["sending", "refused", "problem", "checked"].includes(a.state);
 }
+// What would go out now, in order, and the most it can cost.
 const left = function (count) {
-  let requests = 0, highest = 0;
-  for (const service of start.services) for (let i = 0; i < count && !halted(service); i++)
-    if (!answerOf(service, i)) { requests++; highest += service.highest[i]; }
-  return { requests: requests, highest: highest };
+  const items = [];
+  for (let i = 0; i < count; i++) for (const service of start.services)
+    if (!haltOf(service) && !answerOf(service, i)) items.push({ service: service, index: i });
+  return { items: items, requests: items.length, highest: items.reduce(function (sum, item) { return sum + item.service.highest[item.index]; }, 0) };
 };
 function summary() {
   return start.services.map(function (service) {
@@ -398,14 +434,15 @@ function draw() {
   $("plan").textContent = work.requests
     ? "まだ送っていないもの：" + work.requests + "回（費用の見積もりは最大 " + dollars(work.highest) + "）"
     : !start.services.length ? "比べるサービスがありません。Workerにキーを登録してから、ページを開き直してください。"
-    : start.services.some(halted) ? "止まっているサービスのほかは、すべて送りました。" : "すべて送りました。";
+    : start.services.some(haltOf) ? "止まっているサービスのほかは、すべて送りました。" : "すべて送りました。";
   $("one").disabled = running || !left(1).requests;
   $("all").disabled = running || !work.requests;
   const some = Object.keys(answers).length > 0;
   $("copy").disabled = running || !some;
   $("stopped").replaceChildren();
-  start.services.filter(halted).forEach(function (service) {
-    const line = add($("stopped"), "p", service.label + "は止まっています。下の結果で理由を確かめてください。");
+  start.services.filter(haltOf).forEach(function (service) {
+    const line = add($("stopped"), "p", service.label + "は止まっています。下の結果で理由を確かめてください。" +
+      (haltOf(service).stop === UNSAVED ? "この結果は記録できていません。ページを開き直す前に「結果をコピー」を押してください。" : ""));
     const button = add(line, "button", service.label + "を再開する");
     button.type = "button";
     button.disabled = running;
@@ -446,8 +483,9 @@ function markdown() {
       }), [item.reference]);
     })) + "\n";
 }
-// The Worker decides whether a sentence goes out. Anything unexpected ends the run.
-async function run(count) {
+// The Worker decides whether a sentence goes out; this page only asks for those that were
+// left when it last looked, and that the admin agreed to. Anything unexpected ends the run.
+async function run(count, agree) {
   if (running) return;
   running = true;
   let note = "";
@@ -456,8 +494,12 @@ async function run(count) {
   draw();
   try {
     await refresh();
-    for (let index = 0; index < count; index++) for (const service of start.services) {
-      if (halted(service) || answerOf(service, index)) continue;
+    draw();
+    const work = left(count);
+    if (!work.requests) note = "新しく送るものはありませんでした。\n";
+    else if (!agree(work)) note = "送りませんでした。\n";
+    else for (const { service, index } of work.items) {
+      if (haltOf(service) || answerOf(service, index)) continue;
       say("送信中：" + (index + 1) + "文目 " + service.label);
       const data = await post("/ask", { service: service.id, index: index });
       if (!whole(data.answer, service, index)) throw new Error(UNEXPECTED);
@@ -473,12 +515,19 @@ async function run(count) {
   say(note + "終わりました。");
 }
 async function resume(service) {
-  if (running || !confirm(service.paid
+  const seen = haltOf(service);
+  if (running || !seen || !confirm(service.label + "の" + (seen.index + 1) + "文目（" + (seen.stop || "失敗：" + seen.error) + "）で止まっています。" + (service.paid
     ? "Anthropicの管理画面で、残高が思ったより減っていないことを確かめましたか？再開すると、" + service.label + "へまた送れるようになります。"
-    : service.label + "を再開しますか？")) return;
+    : "再開しますか？"))) return;
   running = true;
   draw();
-  try { take(await post("/resume", { service: service.id })); say(service.label + "を再開しました。"); } catch (error) { say(error.message); }
+  try {
+    take(await post("/resume", { service: service.id, index: seen.index, sentAt: seen.sentAt, state: seen.state }));
+    say(service.label + "を再開しました。");
+  } catch (error) {
+    say(error.message);
+    try { await refresh(); } catch (again) { /* The message already says what to do. */ }
+  }
   running = false;
   draw();
 }
@@ -495,10 +544,11 @@ $("open").addEventListener("click", async function () {
   } catch (error) { say(error.message); }
   $("open").disabled = false;
 });
-$("one").addEventListener("click", function () { run(1); });
+$("one").addEventListener("click", function () { run(1, function () { return true; }); });
 $("all").addEventListener("click", function () {
-  const work = left(start.cases.length);
-  if (confirm(work.requests + "回送ります。費用の見積もりは最大 " + dollars(work.highest) + " です。始めますか？")) run(start.cases.length);
+  run(start.cases.length, function (work) {
+    return confirm(work.requests + "回送ります。費用の見積もりは最大 " + dollars(work.highest) + " です。始めますか？");
+  });
 });
 $("copy").addEventListener("click", async function () {
   const text = markdown();

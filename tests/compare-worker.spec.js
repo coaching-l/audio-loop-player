@@ -35,7 +35,9 @@ test.describe("the Worker", () => {
   };
   const open = (env = ENV) => post("/start", { passphrase: PASSPHRASE }, env);
   const ask = (service, index) => post("/ask", { passphrase: PASSPHRASE, service, index });
-  const resume = (service) => post("/resume", { passphrase: PASSPHRASE, service });
+  // As the page does: for the row that stops the service, as it is now or was seen before.
+  const halt = (service) => ENV.COMPARE_DB.rows("SELECT item AS 'index', sent_at AS sentAt, state FROM compare_answers WHERE service = ? AND state NOT IN ('done', 'checked')", service)[0];
+  const resume = (service, seen = halt(service)) => post("/resume", { passphrase: PASSPHRASE, service, ...seen });
   const states = () => ENV.COMPARE_DB.rows("SELECT service || '/' || item || ' ' || state AS s FROM compare_answers ORDER BY service, item").map((row) => row.s);
 
   test("sends, reads and counts exactly as the production Worker does", async () => {
@@ -94,7 +96,7 @@ test.describe("the Worker", () => {
     for (const path of ["/start", "/resume"]) expect((await post(path, { passphrase: "wrong", service: "haiku" })).status).toBe(403);
     expect((await post("/resume", { passphrase: PASSPHRASE, service: "openai" })).status).toBe(400);
     ENV.COMPARE_DB.broken = true;
-    for (const path of ["/start", "/ask", "/resume"]) expect(await post(path, good)).toEqual({ status: 503, body: { error: "database" } });
+    for (const path of ["/start", "/ask", "/resume"]) expect(await post(path, { ...good, sentAt: 1, state: "problem" })).toEqual({ status: 503, body: { error: "database" } });
     ENV.COMPARE_DB.broken = false;
     expect(states()).toEqual([]);
     expect((await worker.fetch(new Request("https://compare.example/ask"), ENV)).status).toBe(405);
@@ -119,7 +121,7 @@ test.describe("the Worker", () => {
       expect((await open()).body.answers).toEqual([row]);
       return row;
     };
-    expect(await one("deepl")).toEqual({ service: "deepl", index: 0, state: "done", translation: "ディープエルの訳", seconds: expect.any(Number) });
+    expect(await one("deepl")).toEqual({ service: "deepl", index: 0, sentAt: expect.any(Number), state: "done", translation: "ディープエルの訳", seconds: expect.any(Number) });
     const sonnet = await one("sonnet");
     expect(sonnet).toMatchObject({ state: "done", translation: "sonnetの訳", cost: 1600, input: 300, output: 100, outputLimit: 2048 });
     expect(sonnet.stop).toBeUndefined();
@@ -160,7 +162,7 @@ test.describe("the Worker", () => {
     answer = () => null;
     for (let i = 0; i < CASES.length; i++) for (const id of Object.keys(SERVICES)) { await ask(id, i); await ask(id, i); }
     expect(count()).toEqual({ deepl: 20, haiku: 20, sonnet: 20 });
-    for (const id of Object.keys(SERVICES)) await resume(id);
+    for (const id of Object.keys(SERVICES)) expect((await resume(id)).body.error).toBe("changed");
     expect((await ask("sonnet", 5)).body.error).toBe("already");
     expect(calls).toHaveLength(60);
   });
@@ -181,7 +183,7 @@ test.describe("the Worker", () => {
       expect(await ask("sonnet", 1)).toEqual({ status: 409, body: { error: "stopped" } });
       await open();
       expect(await ask("sonnet", 1)).toEqual({ status: 409, body: { error: "stopped" } });
-      await resume("haiku");
+      await resume("haiku", halt("sonnet"));
       expect((await ask("sonnet", 1)).status).toBe(409);
       expect(calls).toHaveLength(before);
       expect((await ask("haiku", 1)).status).toBe(200);
@@ -189,6 +191,42 @@ test.describe("the Worker", () => {
       expect((await ask("sonnet", 1)).status).toBe(200);
       expect((await ask("sonnet", 0)).body.error).toBe(again);
     }
+  });
+
+  test("only the problem the admin has seen can be resumed", async () => {
+    await open();
+    answer = (name) => name === "sonnet" ? claudeAnswer("訳", null) : null;
+    await ask("sonnet", 0);
+    const first = halt("sonnet");
+    for (const seen of [{}, { ...first, index: 1 }, { ...first, sentAt: first.sentAt - 1 }, { ...first, state: "refused" }, { ...first, state: "sending" },
+      { ...first, state: "done" }, { ...first, index: "0" }, { ...first, sentAt: null }])
+      expect(await resume("sonnet", seen), JSON.stringify(seen)).toEqual({ status: 409, body: { error: "changed" } });
+    expect(states()).toEqual(["sonnet/0 problem"]);
+    expect((await resume("sonnet", first)).status).toBe(200);
+    // It went on and met another problem: the go-ahead for the first one is not for this.
+    answer = (name) => name === "sonnet" ? claudeAnswer("訳", { input_tokens: 9000, output_tokens: 2048 }) : null;
+    await ask("sonnet", 1);
+    expect((await resume("sonnet", first)).body.error).toBe("changed");
+    expect((await ask("sonnet", 2)).body.error).toBe("stopped");
+    expect(states()).toEqual(["sonnet/0 checked", "sonnet/1 problem"]);
+    // Seen as "sending", it has become a problem since.
+    expect((await resume("sonnet", { ...halt("sonnet"), state: "sending" })).body.error).toBe("changed");
+    expect(calls).toHaveLength(2);
+  });
+
+  test("a database with other tables is not used, nor changed", async () => {
+    for (const db of [createLedger(), createLedger({ empty: true })]) {
+      if (!db.rows("SELECT name FROM sqlite_master").length) db.sqlite.exec("CREATE TABLE notes (text TEXT)");
+      const before = db.rows("SELECT name FROM sqlite_master ORDER BY name");
+      const env = { ...ENV, COMPARE_DB: db };
+      expect(await open(env)).toEqual({ status: 503, body: { error: "database_in_use" } });
+      expect((await post("/ask", { passphrase: PASSPHRASE, service: "haiku", index: 0 }, env)).status).toBe(503);
+      expect(db.rows("SELECT name FROM sqlite_master ORDER BY name")).toEqual(before);
+    }
+    // D1's own table is there in every database.
+    ENV.COMPARE_DB.sqlite.exec("CREATE TABLE _cf_KV (key TEXT PRIMARY KEY)");
+    for (let i = 0; i < 2; i++) expect((await open()).status).toBe(200);
+    expect(calls).toHaveLength(0);
   });
 
   test("what was sent is known before it goes out, and kept when the page or the Worker is gone", async () => {
@@ -212,7 +250,7 @@ test.describe("the Worker", () => {
     // It may still be on its way: not yet. After a minute it cannot be.
     expect(await resume("sonnet")).toEqual({ status: 409, body: { error: "sending" } });
     ENV.COMPARE_DB.sqlite.exec("UPDATE compare_answers SET sent_at = sent_at - 61000");
-    expect((await resume("sonnet")).body.answers.at(-1)).toEqual({ service: "sonnet", index: 0, state: "checked", error: "結果を受け取れませんでした", cost: null, stop: "費用が不明" });
+    expect((await resume("sonnet")).body.answers.at(-1)).toEqual({ service: "sonnet", index: 0, sentAt: expect.any(Number), state: "checked", error: "結果を受け取れませんでした", cost: null, stop: "費用が不明" });
     expect((await ask("sonnet", 0)).body.error).toBe("already");
     expect((await ask("sonnet", 1)).status).toBe(200);
     expect(count()).toEqual({ haiku: 1, sonnet: 2 });
@@ -314,6 +352,7 @@ test.describe("the page", () => {
     answer = () => null;
     await page.getByRole("button", { name: "Sonnetを再開する" }).click();
     await expect(status(page)).toHaveText("Sonnetを再開しました。");
+    expect(asked.at(-1)).toContain("Sonnetの1文目（費用が見積もりを超過）");
     expect(asked.at(-1)).toContain("残高");
     await expect(page.locator("#stopped")).not.toContainText("Sonnet");
     await expect(page.locator("#plan")).toContainText("19回");
@@ -338,13 +377,114 @@ test.describe("the page", () => {
     // The other page still shows nothing as sent. It asks before it sends.
     await expect(other.locator("#plan")).toContainText("60回");
     await other.getByRole("button", { name: "1文だけ試す" }).click();
-    await expect(status(other)).toHaveText("終わりました。");
+    await expect(status(other)).toHaveText("新しく送るものはありませんでした。\n終わりました。");
     await expect(other.locator("article")).toHaveCount(20);
     expect(calls).toHaveLength(60);
     await page.reload();
     await open(page);
     await expect(page.locator("article")).toHaveCount(20);
     await expect(page.locator("#summary tr").nth(3)).toContainText("Sonnet20 / 20");
+  });
+
+  test("what is sent is what the admin agreed to, also when another page has changed it", async ({ page, context }) => {
+    const other = await context.newPage(), asked = [];
+    accept(page);
+    let agree = false, during = null;
+    other.on("dialog", async (dialog) => { asked.push(dialog.message()); await during?.(); await (agree ? dialog.accept() : dialog.dismiss()); });
+    answer = (name) => name === "sonnet" ? claudeAnswer("訳", null) : null;
+    await open(page);
+    await page.getByRole("button", { name: "1文だけ試す" }).click();
+    await expect(page.locator("#stopped")).toContainText("Sonnetは止まっています");
+    answer = () => null;
+    await open(other);
+    await expect(other.locator("#plan")).toContainText("38回");
+    // Resumed on the first page: the second one says so before it sends.
+    await page.getByRole("button", { name: "Sonnetを再開する" }).click();
+    await expect(status(page)).toHaveText("Sonnetを再開しました。");
+    const all = other.getByRole("button", { name: "全部比べる" });
+    await all.click();
+    await expect(status(other)).toHaveText("送りませんでした。\n終わりました。");
+    expect(asked.at(-1)).toMatch(/^57回送ります。.*\$0\.4[0-9]{3} /);
+    expect(calls).toHaveLength(3);
+    // Resumed while the question is open: what was not in it is not sent.
+    answer = (name) => name === "sonnet" ? new Response("", { status: 500 }) : null;
+    await page.getByRole("button", { name: "全部比べる" }).click();
+    await expect(status(page)).toHaveText("終わりました。");
+    expect(count()).toEqual({ deepl: 20, haiku: 20, sonnet: 2 });
+    ENV.COMPARE_DB.sqlite.exec("DELETE FROM compare_answers WHERE service <> 'sonnet' AND item > 17");
+    answer = () => null;
+    agree = true;
+    during = () => ENV.COMPARE_DB.sqlite.exec("UPDATE compare_answers SET state = 'checked' WHERE state = 'problem'");
+    await all.click();
+    await expect(status(other)).toHaveText("終わりました。");
+    expect(asked.at(-1)).toMatch(/^4回送ります。/);
+    expect(count()).toEqual({ deepl: 22, haiku: 22, sonnet: 2 });
+  });
+
+  test("an old page cannot resume a problem it has not shown", async ({ page, context }) => {
+    const other = await context.newPage();
+    for (const each of [page, other]) accept(each);
+    answer = (name) => name === "sonnet" ? claudeAnswer("訳", null) : null;
+    await open(page);
+    await page.getByRole("button", { name: "1文だけ試す" }).click();
+    await expect(page.locator("#stopped")).toContainText("Sonnet");
+    await open(other);
+    await page.getByRole("button", { name: "Sonnetを再開する" }).click();
+    await expect(status(page)).toHaveText("Sonnetを再開しました。");
+    answer = (name) => name === "sonnet" ? claudeAnswer("訳", { input_tokens: 9000, output_tokens: 2048 }) : null;
+    await page.getByRole("button", { name: "全部比べる" }).click();
+    await expect(status(page)).toHaveText("終わりました。");
+    const before = calls.length;
+    await other.getByRole("button", { name: "Sonnetを再開する" }).click();
+    await expect(status(other)).toHaveText("停止の状態が変わっていたため、再開しませんでした。下の最新の結果を確かめてください。");
+    await expect(other.locator("article").nth(1)).toContainText("費用が見積もりを超過");
+    await expect(other.getByRole("button", { name: "全部比べる" })).toBeDisabled();
+    expect(calls).toHaveLength(before);
+    // Now it has been shown.
+    await other.getByRole("button", { name: "Sonnetを再開する" }).click();
+    await expect(status(other)).toHaveText("Sonnetを再開しました。");
+  });
+
+  test("a result that could not be written down stays on the page, to be copied", async ({ page }) => {
+    accept(page);
+    await open(page);
+    answer = (name) => { if (name === "sonnet") ENV.COMPARE_DB.broken = true; return null; };
+    await page.getByRole("button", { name: "1文だけ試す" }).click();
+    await expect(page.locator("#stopped")).toContainText("ページを開き直す前に「結果をコピー」を押してください。");
+    ENV.COMPARE_DB.broken = false;
+    answer = () => null;
+    const first = page.locator("article").first(), sonnet = page.locator("#summary tr").nth(3);
+    const shown = async () => {
+      await expect(first).toContainText("sonnetの訳");
+      await expect(first).toContainText("結果を記録できませんでした");
+      await expect(sonnet).toContainText("1 / 20");
+      await expect(sonnet).toContainText("$0.0016");
+    };
+    await shown();
+    await page.getByRole("button", { name: "Sonnetを再開する" }).click();
+    await expect(status(page)).toContainText("まだ送信中かもしれません。");
+    await shown();
+    ENV.COMPARE_DB.sqlite.exec("UPDATE compare_answers SET sent_at = sent_at - 61000 WHERE state = 'sending'");
+    // (Its time is changed by hand here, so the page has to see it again.)
+    await page.route("**/start", async (route) => {
+      const response = await route.fetch(), data = await response.json();
+      for (const a of data.answers) if (a.state !== "done") a.sentAt += 61000;
+      await route.fulfill({ response, json: data });
+    });
+    await page.route("**/resume", async (route) => {
+      const response = await route.fetch({ postData: { ...route.request().postDataJSON(), sentAt: route.request().postDataJSON().sentAt - 61000 } });
+      const data = await response.json();
+      for (const a of data.answers || []) if (a.state === "checked") a.sentAt += 61000;
+      await route.fulfill({ response, json: data });
+    });
+    await page.getByRole("button", { name: "Sonnetを再開する" }).click();
+    await expect(status(page)).toHaveText("Sonnetを再開しました。");
+    await shown();
+    await page.getByRole("button", { name: "全部比べる" }).click();
+    await expect(status(page)).toHaveText("終わりました。");
+    await expect(first).toContainText("sonnetの訳");
+    await expect(sonnet).toContainText("20 / 20");
+    expect(count()).toEqual({ deepl: 20, haiku: 20, sonnet: 20 });
   });
 
   test("both pages started together: each sentence still goes out once", async ({ page, context }) => {
@@ -381,6 +521,12 @@ test.describe("the page", () => {
       ({ answer: { cost, ...rest } }) => ({ json: { answer: rest } }),
       ({ answer: row }) => ({ json: { answer: { ...row, cost: 1000000 } } }),
       ({ answer: row }) => ({ json: { answer: { ...row, index: row.index + 1 } } }),
+      // Words that are not the Worker's own.
+      ...["problem", "refused", "sending", "checked"].flatMap((state) => [
+        ({ answer: { translation, ...row } }) => ({ json: { answer: { ...row, state, error: "gateway-text" } } }),
+        ({ answer: row }) => ({ json: { answer: { ...row, state, stop: "gateway-text" } } }),
+      ]),
+      ({ answer: row }) => ({ json: { answer: { ...row, state: "gateway-text" } } }),
     ]) {
       replace = make;
       await all.click();
@@ -395,6 +541,35 @@ test.describe("the page", () => {
     await all.click();
     await expect(page.locator("#plan")).toHaveText("すべて送りました。");
     expect(count()).toEqual({ deepl: 20, haiku: 20, sonnet: 20 });
+  });
+
+  test("kept answers with other words than the Worker's own are not shown either", async ({ page }) => {
+    accept(page);
+    answer = (name) => name === "sonnet" ? new Response("", { status: 500 }) : null;
+    await open(page);
+    await page.getByRole("button", { name: "1文だけ試す" }).click();
+    await expect(page.locator("#stopped")).toContainText("Sonnet");
+    let change;
+    for (const path of ["**/start", "**/resume"]) await page.route(path, async (route) => {
+      const response = await route.fetch(), data = await response.json();
+      if (data.answers) change?.(data.answers.at(-1), data);
+      await route.fulfill({ response, json: data });
+    });
+    for (const make of [(a) => { a.error = "gateway-text"; }, (a) => { a.stop = "gateway-text"; }, (a) => { a.state = "gateway-text"; }, (a, data) => { data.answers = { error: "gateway-text" }; }]) {
+      change = make;
+      await page.reload();
+      await page.getByLabel("合言葉").fill(PASSPHRASE);
+      await page.getByRole("button", { name: "開く" }).click();
+      await expect(status(page)).toContainText("正しい応答がありませんでした");
+      await expect(page.locator("body")).not.toContainText("gateway-text");
+    }
+    change = null;
+    await page.reload();
+    await open(page);
+    change = (a) => { a.error = "gateway-text"; };
+    await page.getByRole("button", { name: "Sonnetを再開する" }).click();
+    await expect(status(page)).toContainText("正しい応答がありませんでした");
+    await expect(page.locator("body")).not.toContainText("gateway-text");
   });
 
   test("closed in the middle, the sentence on its way is not sent again and its result is kept", async ({ page }) => {
@@ -434,6 +609,9 @@ test.describe("the page", () => {
     env = { ...ENV, COMPARE_DB: undefined };
     await enter.click();
     await expect(status(page)).toContainText("データベース（COMPARE_DB）がつながっていません。");
+    env = { ...ENV, COMPARE_DB: createLedger() };
+    await enter.click();
+    await expect(status(page)).toContainText("ほかの表があります。本番のものを選んでいないか");
     env = { ...ENV, DEEPL_API_KEY: "" };
     await open(page);
     await expect(status(page)).toHaveText("DeepLは、キー（DEEPL_API_KEY）が設定されていないため比べません。");
