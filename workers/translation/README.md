@@ -91,7 +91,7 @@ Nodeのサーバー検証と、PC・Android想定のChromiumで翻訳・オフ�
 2026-12-23〜26に、この手順の1〜4・6・7を済ませた（6のマージが先になり、2は12-26。5は行っていない）。やり直すときや、別の環境に置くときも同じ順に行う。**4を済ませる前にアプリのPRをマージしない**（新しいアプリは古いWorkerでは翻訳できない）。
 
 1. D1のデータベースを作り（例 `coaching-l-translation-ledger`。場所は自動のまま、表は作らない）、Workerの Settings → Bindings（Production）で、バインディング `LEDGER` としてつなぐ。
-2. Workerの Settings → Trigger events → Cron triggers で、定期実行を毎日1回にする（「Cron expression」に `10 18 * * *`＝日本時間3時10分。時刻はUTCで指定）。
+2. Workerの Settings → Trigger events → Cron triggers で、定期実行を毎日1回にする（「Cron expression」に `10 18 * * *`＝日本時間3時10分。時刻はUTCで指定）。動いたことは、翌日以降にD1のデータベースの Metrics で確かめる：3時10分ごろに処理があり、下の一覧に `DELETE FROM requests …` がある（この文を使うのは定期実行だけ。「Next」は次の予定で、動いた証拠にはならない）。
 3. 変数 `TRANSLATION_ENGINE=deepl`、`DAILY_LIMIT_PER_USER=50`、`MONTHLY_BUDGET_MICRO_USD=1500000` を、種類「Text」で Production に設定する（空白・引用符・カンマを入れない）。
 4. PRの最終版の `worker.js` を、Edit code で**全部入れ替えて** Deploy する。この時点で古いアプリ（`/translate`）からの翻訳は止まる。
    - 新しいコードかどうかは、編集画面で `LEDGER` を検索して確かめる（古いコードには1つもない）。`/v2/translate` では見分けられない（古いコードにも、DeepLのアドレス `api-free.deepl.com/v2/translate` として入っている）。
@@ -116,7 +116,7 @@ Nodeのサーバー検証と、PC・Android想定のChromiumで翻訳・オフ�
 | `502 upstream_rejected 403` など | 提供会社（DeepLなど）が成功以外を返した。最後の数字は提供会社の番号：`403` はキー・契約、`5` で始まる番号は提供会社の側の一時的な障害の見込み |
 | `429` | 短い時間に続けて使いすぎた（1分に10回まで）か、提供会社の側の利用制限 |
 | `456` | DeepLのクレジットの使い切り |
-| `502 result_unknown` | 提供会社へ送ったが、結果を確かめられなかった（12秒以内に応答がない、通信が切れた、応答を読めない）。有料のAIでは、断られて費用が分からないときも（かかった可能性があるため） |
+| `502 result_unknown` | 提供会社へ送ろうとしたが、要求が届いたか、処理されたか、結果を確かめられなかった（つながらない、12秒以内に応答がない、途中で通信が切れた、応答を読めない）。有料のAIでは、断られて費用が分からないときも（かかった可能性があるため） |
 | `timeout` | 15秒待っても、Workerから応答がなかった |
 | `network` | 通信が途切れた（応答の途中で切れたときも）か、ブラウザが応答を読めなかった（許可していないアドレスからの利用、古いWorkerで事前確認が断られたときなど） |
 | `401` | ログインの期限切れ。ログインし直しても続くなら、`TEAM_DOMAIN`・`ACCESS_AUD` の設定 |
@@ -133,7 +133,7 @@ Cloudflareの画面で分かること：
 | 古い版のアプリでだけ翻訳できる | 本番のWorkerが古い（4をやり直す） |
 | `requests` の `result` が `upstream_rejected` | 提供会社が断った。画面のコードは、DeepLなら `502 upstream_rejected …`、有料のAIなら `502 result_unknown` |
 | 同じく `upstream_limit` | DeepLの利用制限・クレジットの使い切り。画面のコードは `429`・`456` |
-| 同じく `timeout`・`connection`・`upstream_unreadable` | 提供会社の応答が届かない・読めない。画面のコードは `502 result_unknown` |
+| 同じく `timeout`・`connection`・`upstream_unreadable` | 提供会社につながらない（要求が届いたかも分からない）、応答が届かない・読めない。画面のコードは `502 result_unknown` |
 
 人やAIに相談するときは、**画面の案内とエラーコードだけ**を送る。ブラウザの開発ツールの情報（Headers・Payload・Cookie・Response）は送らない。ログイン用の `/auth/handoff` の Response にはログインのトークンが、翻訳できたときの Response には教材の訳が入る。
 

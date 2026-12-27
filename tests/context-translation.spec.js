@@ -695,16 +695,44 @@ test("an answer cut off on its way says network, and is judged as before", async
   }
 });
 
+// Every value the Worker's source gives an "error" (or the variable `code`, which becomes one),
+// however it is spaced; comments are left out. `words` are the plain words. `other` is all the
+// rest (a variable, a condition), each time it occurs: a code that arrives another way, even by
+// a variable name already in use, is not passed over in silence.
+function errorValues(source) {
+  const bare = source.replace(/\/\/.*|\/\*[\s\S]*?\*\/|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/g,
+    (part) => /^\/[/*]/.test(part) ? " " : part);
+  const words = new Set(), other = [];
+  for (const [, value] of bare.matchAll(/\b(?:error|code)\b["']?\s*(?::|=(?![=>]))\s*([^,;}]+)/g)) {
+    const word = value.trim().match(/^(["'`])([a-z_]+)\1\W*$/)?.[2];
+    if (word) words.add(word); else other.push(value.trim());
+  }
+  for (const _ of bare.matchAll(/[{,]\s*error\s*(?=[,}])/g)) other.push("error");   // { error }
+  return { words: [...words].sort(), other: other.sort() };
+}
+
 test("the codes the app shows are the ones the Worker answers with", async () => {
   const source = await readFile("workers/translation/worker.js", "utf8");
-  const answered = new Set([
-    ...[...source.matchAll(/reply\(\d+, \{ error: "([a-z_]+)"/g)].map((m) => m[1]),
-    ...[...source.matchAll(/body: \{ error: "([a-z_]+)"/g)].map((m) => m[1]),
-    ...[...source.matchAll(/code = "([a-z_]+)"/g)].map((m) => m[1]),
-    // reply(502, { error: result.error }): a service that answered without a translation.
-    ...[...source.matchAll(/error: "(upstream_answer)"/g)].map((m) => m[1]),
-  ]);
-  // 401 has a message and a button of its own.
-  expect(answered.delete("unauthenticated")).toBe(true);
-  expect([...answered].sort()).toEqual([...WORKER_CODES].sort());
+  // Never shown as a code. 401 has a message and a button of its own; the reasons a sign-in
+  // fails are answered as 401; the last two are answered as result_unknown, or as a number.
+  const inside = ["unauthenticated", "malformed", "algorithm", "unknown_key", "signature", "issuer", "audience",
+    "claims", "expired", "not_yet", "not_a_user", "upstream_unreadable", "upstream_limit"];
+  // The two places that answer with `code`, the sign-in page's own answer, and a service's failure.
+  const other = ["code", "code", "error", "result.error"];
+  const now = { words: [...WORKER_CODES, ...inside].sort(), other };
+  expect(errorValues(source)).toEqual(now);
+
+  // A new code is noticed however it is written; one in a comment is not a code.
+  const add = (line) => errorValues(source.replace("const auth = ", `${line}\n    const auth = `));
+  for (const line of [
+    'if (x) return reply(503, { error: "new_reason" });', 'if(x)return reply(503,{error:"new_reason"});',
+    'if (x) return reply(503, {\n  error:\n    "new_reason",\n});', "if (x) return reply(503, { 'error': 'new_reason' });",
+    'let code = "new_reason";', 'result.error = "new_reason";',
+  ]) expect(add(line).words, line).toContain("new_reason");
+  for (const line of [
+    'const why = "new_reason"; if (x) return reply(503, { error: why });', 'return reply(503, { error });',
+    'return reply(503, { error: code });',
+    'return reply(503, { error: x ? "new_reason" : "busy" });', 'const fail = (reason) => reply(503, { error: reason });',
+  ]) expect(add(line).other, line).not.toEqual(other);
+  for (const line of ['// reply(503, { error: "new_reason" })', '/* code = "new_reason" */']) expect(add(line), line).toEqual(now);
 });
