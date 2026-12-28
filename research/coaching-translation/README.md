@@ -14,17 +14,7 @@
 
 ## 今の比較の道具（2026-12-27から）
 
-DeepLとClaude（Haiku・Sonnet）の比較には `scripts/compare-translations.mjs` を使う。Workerと同じ頼み方で、訳・秒数・費用を表にする。下の「実行」のPythonの道具は、11月の比較の記録として残す。
-
-```sh
-# 通信なし。送る内容と、費用の上限の見積もりを表示する。
-node scripts/compare-translations.mjs
-# 実際に送る（費用がかかる。管理者の承認の後だけ）。まず1件だけ試す。
-node scripts/compare-translations.mjs --live --only haiku --limit 1
-node scripts/compare-translations.mjs --live
-```
-
-キーは環境変数 `COMPARE_DEEPL_API_KEY`・`COMPARE_ANTHROPIC_API_KEY` から読む。結果はGit管理外の `comparison-results/translations-*`（`test-results/` はテストのたびに空になるので使わない）。答えが届くたびに保存する。参考訳はどのサービスにも送らず、人が見比べるために結果のファイルにだけ入れる。読み取れない指定があれば、何も送らずに止まる。費用が分からない、または見積もりを超えたサービスには、それ以上送らない（この道具はWorkerの台帳を通らないので、本番の予算の上限は効かない）。例文は `cases.json`（コーチングの8文を、指定あり・なしの両方で）と `general-cases.json`（日常会話・仕事の4文を、指定なしで）。
+DeepLとClaude（Haiku・Sonnet）の比較には、管理者用のページ [workers/compare/](../../workers/compare/README.md) を使う。Cloudflareに検証用のWorkerとして置き、キーもそこに登録する。例文は、ここの `cases.json`（コーチングの8文を、指定あり・なしの両方で）と `general-cases.json`（日常会話・仕事の4文を、指定なしで）と同じ。下の「実行」のPythonの道具は、11月の比較の記録として残す。
 
 ## 評価方法
 
